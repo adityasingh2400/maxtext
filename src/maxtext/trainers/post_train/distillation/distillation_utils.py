@@ -652,7 +652,7 @@ class MaxTextCheckpointManager(tunix_checkpoint_manager.CheckpointManager):
 
   Model and optimizer are delegated to Tunix's v1 ``Checkpointer`` unchanged.
   The Grain input pipeline is added as an extra ``"iter"`` checkpointable via
-  ``GrainCheckpointable``, which wraps MaxText's ``GrainCheckpointHandler``.
+  ``GrainCheckpointable``, which implements Orbax's ``StatefulCheckpointable``.
   """
 
   def __init__(

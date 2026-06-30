@@ -60,7 +60,7 @@ async def no_op():
   return None
 
 
-class GrainCheckpointable_v1(ocp.StatefulCheckpointable):
+class GrainCheckpointable(ocp.StatefulCheckpointable):
   """Orbax v1 `StatefulCheckpointable` for MaxText grain data iterators.
 
   This is the v1 port of the `GrainCheckpointHandler`: a single object that
@@ -89,7 +89,7 @@ class GrainCheckpointable_v1(ocp.StatefulCheckpointable):
   """
 
   def __init__(self, item, *, restore_process_index=None, restore_process_count=None, step=None):
-    """Initializes a GrainCheckpointable_v1.
+    """Initializes a GrainCheckpointable.
 
     Args:
       item: a grain iterator, a grain `ElasticIterator`, a
@@ -217,17 +217,17 @@ class GrainCheckpointable_v1(ocp.StatefulCheckpointable):
     return _read_single_fallback()
 
 
-def for_save(step: int, data_iterator: Any, expansion_factor_real_data: int) -> GrainCheckpointable_v1:
-  """Builds the v1 ``GrainCheckpointable_v1`` for saving the grain iterator."""
+def for_save(step: int, data_iterator: Any, expansion_factor_real_data: int) -> GrainCheckpointable:
+  """Builds the v1 ``GrainCheckpointable`` for saving the grain iterator."""
   if isinstance(data_iterator, RemoteIteratorWrapper):
-    return GrainCheckpointable_v1(data_iterator, step=step)
+    return GrainCheckpointable(data_iterator, step=step)
 
   if (
       not isinstance(data_iterator, list)
       and hasattr(data_iterator, "local_iterator")
       and isinstance(data_iterator.local_iterator, ElasticIterator)
   ):
-    return GrainCheckpointable_v1(data_iterator.local_iterator)
+    return GrainCheckpointable(data_iterator.local_iterator)
 
   iterators = data_iterator if isinstance(data_iterator, list) else [data_iterator]
   process_count_total = jax.process_count() * len(iterators)
@@ -235,9 +235,7 @@ def for_save(step: int, data_iterator: Any, expansion_factor_real_data: int) -> 
     process_count_total = process_count_total // expansion_factor_real_data
 
   if len(iterators) == 1 and process_count_total == jax.process_count():
-    return GrainCheckpointable_v1(
-        iterators[0].local_iterator if hasattr(iterators[0], "local_iterator") else iterators[0]
-    )
+    return GrainCheckpointable(iterators[0].local_iterator if hasattr(iterators[0], "local_iterator") else iterators[0])
 
   specs = [
       (
@@ -247,22 +245,22 @@ def for_save(step: int, data_iterator: Any, expansion_factor_real_data: int) -> 
       )
       for i, di in enumerate(iterators)
   ]
-  return GrainCheckpointable_v1(specs)
+  return GrainCheckpointable(specs)
 
 
 def for_restore(
     checkpoint_manager: Any, step: int, data_iterator: Any, expansion_factor_real_data: int
-) -> GrainCheckpointable_v1:
-  """Builds the v1 ``GrainCheckpointable_v1`` for restoring the grain iterator."""
+) -> GrainCheckpointable:
+  """Builds the v1 ``GrainCheckpointable`` for restoring the grain iterator."""
   if isinstance(data_iterator, RemoteIteratorWrapper):
-    return GrainCheckpointable_v1(data_iterator, step=step)
+    return GrainCheckpointable(data_iterator, step=step)
 
   if (
       not isinstance(data_iterator, list)
       and hasattr(data_iterator, "local_iterator")
       and isinstance(data_iterator.local_iterator, ElasticIterator)
   ):
-    return GrainCheckpointable_v1(data_iterator.local_iterator)
+    return GrainCheckpointable(data_iterator.local_iterator)
 
   directory = checkpoint_manager.directory / str(step) / "iter"
   process_count_jax = jax.process_count()
@@ -281,7 +279,7 @@ def for_restore(
     )
     local_iterators = [x.local_iterator if hasattr(x, "local_iterator") else x for x in data_iterator]
     restore_process_index = [jax.process_index() + i * process_count_jax for i in range(scaling_factor)]
-    return GrainCheckpointable_v1(
+    return GrainCheckpointable(
         local_iterators, restore_process_index=restore_process_index, restore_process_count=process_count_stored
     )
 
@@ -290,7 +288,7 @@ def for_restore(
         f"{process_count_stored} processes found in Grain checkpoint directory {directory}, matching the number of "
         "jax processes, please do not set expansion_factor_real_data."
     )
-    return GrainCheckpointable_v1(
+    return GrainCheckpointable(
         data_iterator.local_iterator if hasattr(data_iterator, "local_iterator") else data_iterator
     )
 
@@ -298,7 +296,7 @@ def for_restore(
     assert not isinstance(
         data_iterator, list
     ), "when expansion_factor_real_data > 1, the data iterator should not be a list."
-    return GrainCheckpointable_v1(
+    return GrainCheckpointable(
         data_iterator.local_iterator if hasattr(data_iterator, "local_iterator") else data_iterator,
         restore_process_index=jax.process_index(),
         restore_process_count=process_count_stored,
@@ -426,44 +424,6 @@ class GrainCheckpointRestore(ocp_v0.args.CheckpointArgs):
   item: Any
   process_index: Optional[int | list[int]] = None
   process_count: Optional[int] = None
-
-
-class GrainCheckpointable(ocp.StatefulCheckpointable):
-  """Adapts `GrainCheckpointHandler` to Orbax v1's `StatefulCheckpointable`."""
-
-  def __init__(
-      self,
-      *,
-      save_args: GrainCheckpointSave | None = None,
-      restore_args: GrainCheckpointRestore | None = None,
-  ):
-    self._handler = GrainCheckpointHandler()
-    self._save_args = save_args
-    self._restore_args = restore_args
-
-  async def save(self, directory):
-    """Saves the Grain iterator state to the given directory."""
-    # `GrainCheckpointHandler.save` snapshots iterator state (`get_state`) AND
-    # writes it; both must happen in this (blocking) save phase, NOT in the
-    # returned background coroutine.
-    path = await directory.await_creation()
-    self._handler.save(path, args=self._save_args)
-
-    async def _committed():  # nothing left for the background commit phase
-      return None
-
-    return _committed()
-
-  async def load(self, directory: epath.Path):
-    """Loads the Grain iterator state from the given directory."""
-    handler, args = self._handler, self._restore_args
-
-    # This will be ran to completion so asynchronous portion is just for
-    # compatibility with Orbax v1 API.
-    async def _background_load():
-      await asyncio.to_thread(handler.restore, directory, args=args)
-
-    return _background_load()
 
 
 # TODO(b/534897901): Remove find_idx + replica_devices once Orbax exposes multislice.
