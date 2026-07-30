@@ -978,9 +978,7 @@ class YarnRotaryEmbedding(nnx.Module):
         cos = jnp.real(freqs)[..., jnp.newaxis]
         sin = jnp.imag(freqs)[..., jnp.newaxis]
         if self.shard_mode == ShardMode.EXPLICIT:
-          rotated_sharding = create_sharding(
-              self.mesh, ("activation_batch", "activation_length", None, None, None)
-          )
+          rotated_sharding = create_sharding(self.mesh, ("activation_batch", "activation_length", None, None, None))
           cos = jnp.broadcast_to(cos, pairs.shape, out_sharding=rotated_sharding)
           sin = jnp.broadcast_to(sin, pairs.shape, out_sharding=rotated_sharding)
         swapped = jnp.flip(pairs, axis=-1)
