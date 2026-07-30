@@ -1812,7 +1812,7 @@ class YarnRope(BaseModel):
   )
 
   @model_validator(mode="after")
-  def validate_rope_pairwise(self) -> "Rope":
+  def validate_rope_pairwise(self) -> "YarnRope":
     if self.rope_pairwise and not self.rope_interleave:
       raise ValueError("rope_pairwise=True requires rope_interleave=True.")
     return self
