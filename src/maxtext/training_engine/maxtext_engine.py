@@ -21,6 +21,7 @@ the MaxRL AbstractTrainer interface without running an outer loop.
 from __future__ import annotations
 
 from collections.abc import Callable
+import dataclasses
 from typing import Any
 
 from absl import logging
@@ -28,6 +29,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from maxtext.common import common_types
+from maxtext.common import train_state_nnx
 from maxtext.configs import pyconfig
 from maxtext.trainers.pre_train import train as maxtext_train
 from maxtext.training_engine import abstract_engine
@@ -135,12 +137,107 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._gen_model_input_fn = gen_model_input_fn
     return self
 
+  def _fwd_bwd_kernel(self, state, batch):
+    """Executes a single forward and backward pass to compute gradients."""
+    devices = jax.devices("tpu") if jax.default_backend() == "tpu" else jax.devices()
+    mesh = (
+        self._mesh
+        if self._mesh is not None
+        else jax.make_mesh(
+            (1, 1, 1, 1),
+            ("data", "fsdp", "expert", "context"),
+            devices=devices[:1],
+        )
+    )
+
+    state_mesh_shardings = jax.tree.map(
+        lambda x: jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
+        state,
+    )
+    params_shardings = jax.tree.map(
+        lambda x: jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
+        state.params if hasattr(state, "params") else nnx.state(self._model, nnx.Param),
+    )
+    loss_callable = self._loss_fn if self._loss_fn is not None else maxtext_train.loss_fn
+    model = getattr(state, "model", self._model)
+    loss, aux, micro_grads = gradient_accumulation.gradient_accumulation_loss_and_grad(
+        loss_callable,
+        self._config,
+        model,
+        state_mesh_shardings,
+        params_shardings,
+        batch,
+        None,
+    )
+    return loss, aux, micro_grads
+
+  def _update_kernel(self, state, accumulated_grads, micro_step_count):
+    """Applies accumulated gradients to update the NNX model state."""
+    if state is not None:
+      # TODO(mazumdera): Figure out how exactly we should normalize the losses
+      # (if at all). Given that inputs are varying in size, it not correct to
+      # simply divide by the number of micro-steps.
+      grads = jax.tree.map(
+          lambda g: g / max(micro_step_count, 1),
+          accumulated_grads,
+      )
+      if getattr(self._config, "gradient_clipping_threshold", 0.0) > 0:
+        grads = maxtext_utils.apply_gradient_clipping(grads, None, self._config.gradient_clipping_threshold)
+      if hasattr(state, "apply_gradients"):
+        if getattr(self._config, "skip_step_on_spikes", False):
+          grad_norm = max_utils.l2norm_pytree(grads)
+          self.record_metrics("gradient_norm", grad_norm)
+          mean_loss = jnp.mean(jnp.array(self._cached_losses)) if self._cached_losses else jnp.array(0.0)
+          state.apply_gradients(grads, loss=mean_loss, grad_norm=grad_norm)
+          opt_obj = getattr(state, "optimizer", self._optimizer)
+          if opt_obj is not None:
+            opt_state = nnx.to_pure_dict(nnx.state(opt_obj)).get("opt_state", {})
+            is_skipped = opt_state.get("is_skipped") if isinstance(opt_state, dict) else None
+            if is_skipped is not None:
+              self.record_metrics("step_skipped", is_skipped.astype(jnp.float32))
+        else:
+          state.apply_gradients(grads)
+    return state
+
   def compile(self, dummy_data: abstract_engine.TrainerPayload) -> None:
-    """Triggers SPMD JIT compilation of fwd_bwd, update, and eval steps.
+    """Triggers SPMD JIT compilation of fwd_bwd and update steps.
 
     Args:
       dummy_data: Sample TrainerPayload providing representative tensor shapes.
     """
+    if self._compiled:
+      return
+
+    if self._state is None:
+      self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
+
+    if self._mesh is not None:
+      data_sharding = jax.sharding.get_input_data_sharding(self._config, self._mesh)
+      state_mesh_shardings = jax.tree.map(lambda x: jax.sharding.NamedSharding(self._mesh, x), self._state)
+      fwd_bwd_in_shardings = (state_mesh_shardings, data_sharding)
+      fwd_bwd_out_shardings = (None, None, state_mesh_shardings.params)
+      update_in_shardings = (state_mesh_shardings, state_mesh_shardings.params)
+      update_out_shardings = state_mesh_shardings
+    else:
+      fwd_bwd_in_shardings = None
+      fwd_bwd_out_shardings = None
+      update_in_shardings = None
+      update_out_shardings = None
+
+    # 1. JIT Compile Micro FWD/BWD Pass
+    self._compiled_fwd_bwd = jax.jit(
+        self._fwd_bwd_kernel,
+        in_shardings=fwd_bwd_in_shardings,
+        out_shardings=fwd_bwd_out_shardings,
+    )
+
+    # 2. JIT Compile Optimizer Update Pass
+    self._compiled_update = jax.jit(
+        self._update_kernel,
+        in_shardings=update_in_shardings,
+        out_shardings=update_out_shardings,
+        static_argnums=(2,),
+    )
     self._compiled = True
 
   def fwd_bwd(self, payload: abstract_engine.TrainerPayload) -> None:
@@ -151,9 +248,10 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     if self._gen_model_input_fn is not None:
       batch = self._gen_model_input_fn(payload)
+    elif dataclasses.is_dataclass(payload):
+      batch = {k: getattr(payload, k) for k in payload.__dataclass_fields__ if getattr(payload, k) is not None}
     else:
       batch = payload
-    loss_callable = self._loss_fn if self._loss_fn is not None else maxtext_train.loss_fn
 
     model = getattr(self._state, "model", None) if self._state is not None else self._model
     if not isinstance(model, nnx.Module):
@@ -162,16 +260,12 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     # Wait for previous computations to finish before dispatching the next one to TPU.
     self._throttler.wait_for_next()
 
-    # TODO(mazumdera): This function call should be pre-compiled.
-    loss, aux, micro_grads = gradient_accumulation.gradient_accumulation_loss_and_grad(
-        loss_callable,
-        self._config,
-        model,
-        None,
-        None,
-        batch,
-        None,
-    )
+    if self._state is None:
+      self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
+    if self._compiled and hasattr(self, "_compiled_fwd_bwd"):
+      loss, aux, micro_grads = self._compiled_fwd_bwd(self._state, batch)
+    else:
+      loss, aux, micro_grads = self._fwd_bwd_kernel(self._state, batch)
 
     # Don't add metrics to the throttler queue because metrics are logged after
     # the update step.
@@ -211,30 +305,14 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._throttler.wait_for_next()
 
     # TODO(mazumdera): The logic below should be pre-compiled.
-    if self._state is not None:
-      # TODO(mazumdera): Figure out how exactly we should normalize the losses
-      # (if at all). Given that inputs are varying in size, it not correct to
-      # simply divide by the number of micro-steps.
-      grads = jax.tree.map(
-          lambda g: g / max(self._micro_step_count, 1),
-          self._accumulated_grads,
-      )
-      if getattr(self._config, "gradient_clipping_threshold", 0.0) > 0:
-        grads = maxtext_utils.apply_gradient_clipping(grads, None, self._config.gradient_clipping_threshold)
-      if hasattr(self._state, "apply_gradients"):
-        if getattr(self._config, "skip_step_on_spikes", False):
-          grad_norm = max_utils.l2norm_pytree(grads)
-          self.record_metrics("gradient_norm", grad_norm)
-          mean_loss = jnp.mean(jnp.array(self._cached_losses)) if self._cached_losses else jnp.array(0.0)
-          self._state.apply_gradients(grads, loss=mean_loss, grad_norm=grad_norm)
-          opt_obj = getattr(self._state, "optimizer", self._optimizer)
-          if opt_obj is not None:
-            opt_state = nnx.to_pure_dict(nnx.state(opt_obj)).get("opt_state", {})
-            is_skipped = opt_state.get("is_skipped") if isinstance(opt_state, dict) else None
-            if is_skipped is not None:
-              self.record_metrics("step_skipped", is_skipped.astype(jnp.float32))
-        else:
-          self._state.apply_gradients(grads)
+    if self._state is None:
+      self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
+
+    if self._compiled and hasattr(self, "_compiled_update"):
+      self._state = self._compiled_update(self._state, self._accumulated_grads, self._micro_step_count)
+    else:
+      if self._state is not None:
+        self._state = self._update_kernel(self._state, self._accumulated_grads, self._micro_step_count)
 
     # Add the state to the throttler queue so jax.block_until_ready() waits
     # for the optimizer update to complete before logging the metrics.
@@ -300,7 +378,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
   def record_metrics(
       self,
       name: str,
-      metric: abstract_engine.WeightedMetric | jax.Array | float | int,
+      metric: abstract_engine.WeightedMetric | jax.Array | float | int | dict[str, Any],
       aggregation_fn: Callable[[jax.Array], Any] | None = None,
   ) -> None:
     """Records a metric into the buffer, appending to JAX arrays.
@@ -310,12 +388,21 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       metric: The metric to record.
       aggregation_fn: The aggregation function to apply to the metric.
     """
-    self._metrics_recorder.buffer_metrics(
-        train_step=self.train_step,
-        name=name,
-        metric=metric,
-        aggregation_fn=aggregation_fn,
-    )
+    if isinstance(metric, dict):
+      for sub_k, sub_v in metric.items():
+        if sub_v is not None:
+          self.record_metrics(
+              f"{name}/{sub_k}" if name else sub_k,
+              sub_v,
+              aggregation_fn=aggregation_fn,
+          )
+    else:
+      self._metrics_recorder.buffer_metrics(
+          train_step=self.train_step,
+          name=name,
+          metric=metric,
+          aggregation_fn=aggregation_fn,
+      )
 
   def get_metrics(self, clear_cache: bool = True) -> abstract_engine.MetricsBuffer:
     """Returns accumulated step metrics as an on-device MetricsBuffer.

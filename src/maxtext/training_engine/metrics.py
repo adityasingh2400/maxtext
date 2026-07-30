@@ -107,11 +107,12 @@ class MetricsRecorder:
         new_sum = jax.numpy.append(current_val.unreduced_sum, metric.unreduced_sum)
         new_denom = jax.numpy.append(current_val.denominator, metric.denominator)
         buffer.weighted_metrics[name] = dataclasses.replace(current_val, unreduced_sum=new_sum, denominator=new_denom)
-    else:
+    elif metric is not None:
       if name not in buffer.scalar_metrics:
         buffer.scalar_metrics[name] = jax.numpy.atleast_1d(jax.numpy.asarray(metric))
       else:
         buffer.scalar_metrics[name] = jax.numpy.append(buffer.scalar_metrics[name], metric)
+
     self._metrics_buffer[-1] = buffer
 
   def get_metrics(self, clear_cache: bool = True) -> list[abstract_engine.MetricsBuffer]:

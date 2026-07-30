@@ -103,7 +103,7 @@ class MaxTextTrainingEngineTest(absltest.TestCase):
     mock_ga.return_value = (
         jnp.array(0.5),
         {},
-        {"weights": jnp.array([0.1, 0.2])},
+        nnx.state(DummyNNXModel(), nnx.Param),
     )
 
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
@@ -258,8 +258,9 @@ class MaxTextTrainingEngineTest(absltest.TestCase):
     mock_ga.return_value = (
         jnp.array(0.5),
         {},
-        {"weights": jnp.array([0.1, 0.2])},
+        nnx.state(DummyNNXModel(), nnx.Param),
     )
+
     self.mock_config.max_inflight_computations = 2
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
 
