@@ -203,6 +203,7 @@ class YarnRotaryEmbeddingTest(unittest.TestCase):
         mesh=self.mesh,
         max_position_embeddings=16384,
         original_max_position_embeddings=4096,
+        interleave=True,
         pairwise=True,
         rngs=self.rngs,
     )
@@ -261,6 +262,26 @@ class YarnRotaryEmbeddingTest(unittest.TestCase):
 
     # Output should match default
     expected = jnp.array([[[[1.0, 1.0, 1.0, 1.0]], [[-0.300781, 0.996094, 1.38281, 1.00781]]]])
+    np.testing.assert_allclose(outputs, expected, atol=1e-5)
+
+  def test_pairwise_explicit_shard_mode_call(self):
+    layer = embeddings.YarnRotaryEmbedding(
+        embedding_dims=4,
+        mesh=self.mesh,
+        max_position_embeddings=16384,
+        original_max_position_embeddings=4096,
+        interleave=True,
+        pairwise=True,
+        shard_mode=maxtext_utils.ShardMode.EXPLICIT,
+        rngs=self.rngs,
+    )
+    inputs = jnp.ones((1, 2, 1, 4))
+    position = jnp.array([[0, 1]])
+    outputs = layer(inputs, position=position)
+    self.assertEqual(outputs.shape, (1, 2, 1, 4))
+
+    # Output should match default interleaved YaRN RoPE
+    expected = jnp.array([[[[1.0, 1.0, 1.0, 1.0]], [[-0.300781, 1.38281, 0.996094, 1.00781]]]])
     np.testing.assert_allclose(outputs, expected, atol=1e-5)
 
 
