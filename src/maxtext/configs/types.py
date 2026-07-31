@@ -2914,6 +2914,14 @@ class MaxTextConfig(
     self.moe_mlp_dim = (2**mlp_dim_scale) * self.base_moe_mlp_dim
     self.num_decoder_layers = (2**layer_scale) * self.base_num_decoder_layers
 
+    # Automatically determine number of slices if not specified.
+    raw_keys_for_num_slices = {
+        "num_slices": self.num_slices,
+        "hardware": self.hardware,
+        "compile_topology_num_slices": self.compile_topology_num_slices,
+    }
+    self.num_slices = max_utils.get_num_slices(raw_keys_for_num_slices, config=self)
+
     # E. HARDWARE-DEPENDENT CALCULATIONS
     if self.elastic_enabled:
       elastic_utils.ensure_elastic_manager_initialized(self)
@@ -2942,14 +2950,6 @@ class MaxTextConfig(
     except (RuntimeError, IndexError):
       logger.warning("JAX device system not available for config validation. Assuming 1 device.")
 
-    # Automatically determine number of slices if not specified.
-    raw_keys_for_num_slices = {
-        "num_slices": self.num_slices,
-        "hardware": self.hardware,
-        "compile_topology_num_slices": self.compile_topology_num_slices,
-    }
-    self.num_slices = max_utils.get_num_slices(raw_keys_for_num_slices)
-
     # Check for AQT deprecation warning
     if self.quantization and not self.use_qwix_quantization:
       if self.quantization not in (
@@ -2972,12 +2972,12 @@ class MaxTextConfig(
     def calculate_global_batch_sizes(per_device_batch_size, expansion_factor, num_devices, grad_accum_steps):
       """Helper to calculate global and micro batch sizes for training and loading."""
       if per_device_batch_size < 1.0:
-        micro_batch_to_load = num_devices * (expansion_factor if expansion_factor > 0 else 1)
+        micro_batch_to_load = max(1, int(num_devices * (expansion_factor if expansion_factor > 0 else 1)))
       else:
-        micro_batch_to_load = int(num_devices * per_device_batch_size * (expansion_factor if expansion_factor > 0 else 1))
-      micro_batch_to_train = int(num_devices * per_device_batch_size)
-      global_batch_to_load = int(micro_batch_to_load * grad_accum_steps)
-      global_batch_to_train = int(micro_batch_to_train * grad_accum_steps)
+        micro_batch_to_load = max(1, int(num_devices * per_device_batch_size * (expansion_factor if expansion_factor > 0 else 1)))
+      micro_batch_to_train = max(1, int(num_devices * per_device_batch_size))
+      global_batch_to_load = max(1, int(micro_batch_to_load * grad_accum_steps))
+      global_batch_to_train = max(1, int(micro_batch_to_train * grad_accum_steps))
       return global_batch_to_load, global_batch_to_train, micro_batch_to_train
 
     # Calculate final training batch sizes.

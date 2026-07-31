@@ -28,10 +28,11 @@ from pathwaysutils.elastic.manager import ScaleUpSignalError
 class FakeDevice:
   """Fake Device object."""
 
-  def __init__(self, slice_index=0, process_index=0, task_id=0):
+  def __init__(self, slice_index=0, process_index=0, task_id=0, coords=(0, 0, 0)):
     self.slice_index = slice_index
     self.process_index = process_index
     self.task_id = task_id
+    self.coords = coords
 
 
 class FakeConfig:
@@ -59,7 +60,8 @@ class ElasticUtilsTest(parameterized.TestCase):
     self.original_gcs_utils = elastic_utils.gcs_utils
     self.original_max_logging = elastic_utils.max_logging
     self.original_manager_class = pathwaysutils.elastic.manager.Manager
-    self.original_scale_up_signal_error = getattr(pathwaysutils.elastic.manager, "ScaleUpSignalError", None)
+    self.original_scale_up_signal_error = pathwaysutils.elastic.manager.ScaleUpSignalError
+    self.original_elastic = elastic_utils.elastic
 
     # Initialize fakes as mocks
     self.fake_gcs_utils = create_autospec(gcs_utils)
@@ -69,6 +71,9 @@ class ElasticUtilsTest(parameterized.TestCase):
     self.fake_jax = create_autospec(self.original_jax)
     self.fake_manager = create_autospec(self.original_manager_class, instance=True)
     self.fake_manager.available_inactive_slices = set()
+    self.fake_elastic = create_autospec(self.original_elastic)
+    self.fake_elastic.wait_for_slices.return_value = {0}
+    self.fake_elastic.get_slice_to_devices.return_value = {0: []}
 
     # Configure default behaviors if needed
     self.fake_pathwaysutils.is_pathways_backend_used.return_value = True
@@ -79,6 +84,7 @@ class ElasticUtilsTest(parameterized.TestCase):
     elastic_utils.jax = self.fake_jax
     elastic_utils.gcs_utils = self.fake_gcs_utils
     elastic_utils.max_logging = self.fake_logging
+    elastic_utils.elastic = self.fake_elastic
 
     # Hook up pathwaysutils.elastic.manager.Manager to return our fake_manager
     pathwaysutils.elastic.manager.Manager = lambda *args, **kwargs: self.fake_manager  # pyrefly: ignore[bad-assignment]
@@ -92,6 +98,7 @@ class ElasticUtilsTest(parameterized.TestCase):
     elastic_utils.jax = self.original_jax
     elastic_utils.gcs_utils = self.original_gcs_utils
     elastic_utils.max_logging = self.original_max_logging
+    elastic_utils.elastic = self.original_elastic
     pathwaysutils.elastic.manager.Manager = self.original_manager_class
     pathwaysutils.elastic.manager.ScaleUpSignalError = (  # pyrefly: ignore[bad-assignment]
         self.original_scale_up_signal_error,
@@ -276,6 +283,7 @@ class ElasticUtilsTest(parameterized.TestCase):
     device0 = FakeDevice(slice_index=0)
     self.fake_jax.devices.return_value = [device0]
     self.fake_manager.active_slice_indices = {1}
+    self.fake_elastic.wait_for_slices.return_value = {1}
 
     with self.assertRaisesRegex(ValueError, "Elastic single-controller MTC initialization found no active devices."):
       elastic_utils.single_controller_mtc_init_kwargs(self._base_mtc_keys())
@@ -435,6 +443,9 @@ class ElasticUtilsTest(parameterized.TestCase):
 
     class ReadOnlyConfig:
       elastic_manager = None
+      elastic_min_slice_count = 0
+      num_slices = 1
+      elastic_timeout_seconds = 600
 
       def __init__(self):
         object.__setattr__(self, "elastic_enabled", True)
@@ -447,6 +458,18 @@ class ElasticUtilsTest(parameterized.TestCase):
 
     # Should not raise ValueError
     elastic_utils.ensure_elastic_manager_initialized(config)
+    self.assertEqual(elastic_utils.elastic_manager, self.fake_manager)
+
+  def test_ensure_elastic_manager_initialized_waits_for_slices(self):
+    """Tests that ensure_elastic_manager_initialized calls wait_for_slices before creating Manager."""
+    config = FakeConfig()
+    config.elastic_enabled = True
+    config.num_slices = 2
+    config.elastic_timeout_seconds = 600
+    self.fake_pathwaysutils.is_pathways_backend_used.return_value = True
+
+    elastic_utils.ensure_elastic_manager_initialized(config)
+    self.fake_elastic.wait_for_slices.assert_called_once()
     self.assertEqual(elastic_utils.elastic_manager, self.fake_manager)
 
   @parameterized.parameters(
@@ -466,6 +489,87 @@ class ElasticUtilsTest(parameterized.TestCase):
 
     self.fake_manager.available_inactive_slices = available_inactive_slices
     self.assertEqual(elastic_utils.is_scale_up_event(config), expected)
+
+  def test_recalculate_batch_sizes(self):
+    class DummyConfig:
+      def __init__(self):
+        self.num_target_devices = 0
+        self.per_device_batch_size = 2
+        self.eval_per_device_batch_size = 2
+        self.expansion_factor_real_data = -1
+        self.gradient_accumulation_steps = 1
+        self.enable_rampup_batch_size = False
+        self.global_batch_size_to_load = 0
+        self.global_batch_size_to_train_on = 0
+        self.micro_batch_size_to_train_on = 0
+        self.global_batch_size_to_load_eval = 0
+        self.global_batch_size_to_eval_on = 0
+        self.micro_batch_size_to_eval_on = 0
+
+    config = DummyConfig()
+    elastic_utils.recalculate_batch_sizes(config, 64)
+    self.assertEqual(config.num_target_devices, 64)
+    self.assertEqual(config.global_batch_size_to_load, 128)
+    self.assertEqual(config.global_batch_size_to_train_on, 128)
+    self.assertEqual(config.micro_batch_size_to_train_on, 128)
+    self.assertEqual(config.global_batch_size_to_load_eval, 128)
+    self.assertEqual(config.global_batch_size_to_eval_on, 128)
+    self.assertEqual(config.micro_batch_size_to_eval_on, 128)
+
+  def test_recalculate_batch_sizes_minimum_bound(self):
+    class DummyMinConfig:
+      def __init__(self):
+        self.num_target_devices = 0
+        self.per_device_batch_size = 0.0
+        self.eval_per_device_batch_size = 0.0
+        self.expansion_factor_real_data = -1
+        self.gradient_accumulation_steps = 0
+        self.enable_rampup_batch_size = False
+        self.global_batch_size_to_load = 0
+        self.global_batch_size_to_train_on = 0
+        self.micro_batch_size_to_train_on = 0
+        self.global_batch_size_to_load_eval = 0
+        self.global_batch_size_to_eval_on = 0
+        self.micro_batch_size_to_eval_on = 0
+
+    config = DummyMinConfig()
+    elastic_utils.recalculate_batch_sizes(config, 64)
+    self.assertEqual(config.num_target_devices, 64)
+    self.assertEqual(config.global_batch_size_to_load, 1)
+    self.assertEqual(config.global_batch_size_to_train_on, 1)
+    self.assertEqual(config.micro_batch_size_to_train_on, 1)
+
+  def test_recalculate_batch_sizes_rampup(self):
+    class DummyRampupConfig:
+      def __init__(self):
+        self.num_target_devices = 0
+        self.per_device_batch_size = 2
+        self.eval_per_device_batch_size = 2
+        self.per_device_batch_size_start = 1
+        self.per_device_batch_size_increment = 1
+        self.global_rampup_samples = 1000
+        self.expansion_factor_real_data = -1
+        self.gradient_accumulation_steps = 1
+        self.enable_rampup_batch_size = True
+        self.global_batch_size_to_load = 0
+        self.global_batch_size_to_train_on = 0
+        self.micro_batch_size_to_train_on = 0
+        self.global_batch_size_to_load_eval = 0
+        self.global_batch_size_to_eval_on = 0
+        self.micro_batch_size_to_eval_on = 0
+        self.global_batch_size_to_load_start = 0
+        self.global_batch_size_to_load_increment = 0
+        self.rampup_samples_per_increment_to_load = 0
+        self.rampup_end_step = 0
+
+    config = DummyRampupConfig()
+    elastic_utils.recalculate_batch_sizes(config, 64)
+    self.assertEqual(config.num_target_devices, 64)
+    self.assertEqual(config.global_batch_size_to_load, 128)
+    self.assertEqual(config.global_batch_size_to_load_start, 64)
+    self.assertEqual(config.global_batch_size_to_load_increment, 64)
+    self.assertEqual(config.rampup_samples_per_increment_to_load, 1000.0)
+    self.assertGreater(config.rampup_end_step, 0)
 
 
 if __name__ == "__main__":

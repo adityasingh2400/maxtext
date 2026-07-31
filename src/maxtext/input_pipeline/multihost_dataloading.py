@@ -211,14 +211,16 @@ class RemoteIterator:
     local_data = next(self.iterator)
 
     def form_global_array_colocated_python(path, array, devices, global_shape, sharding):
+      total_mesh_devices = len(sharding.mesh.devices.flat)
       try:
-        device_arrays = np.split(array, len(devices), axis=0)
+        global_splits = np.split(array, total_mesh_devices, axis=0)
       except ValueError as array_split_error:
         raise ValueError(
             f"Unable to put to devices shape {array.shape} with "
-            f"local device count {len(devices)} "
+            f"total mesh device count {total_mesh_devices} "
             f"at {jtu.keystr(path)}"
         ) from array_split_error
+      device_arrays = global_splits[:len(devices)]
       device_arrays = jax.device_put(device_arrays, devices)
       return jax.make_array_from_single_device_arrays(shape=global_shape, sharding=sharding, arrays=device_arrays)
 

@@ -865,118 +865,14 @@ def recover(
           "Active slices after recovery: %s",
           elastic_manager.active_slice_indices,
       )
+      elastic_utils.elastic_manager = elastic_manager
       _logger.info(
           "Active devices after recovery: %d",
           len(elastic_utils.live_devices(config)),
       )
 
-      elastic_utils.elastic_manager = elastic_manager
-
       # Dynamically mutate the config to match the degraded slice topology
-      new_slice_count = elastic_manager.active_slice_count
-      _logger.info(
-          "[*] Dynamically mutating config.num_slices and"
-          " config.dcn_data_parallelism to: %d",
-          new_slice_count,
-      )
-      object.__setattr__(config, "num_slices", new_slice_count)
-      object.__setattr__(config, "dcn_data_parallelism", new_slice_count)
-
-      # Update DCN data parallel axis in dcn_parallelism list
-      data_axis_idx = config.mesh_axes.index("data")
-      config.dcn_parallelism[data_axis_idx] = new_slice_count
-
-      # Recalculate num_target_devices and batch sizes for the new topology
-      new_num_devices = len(elastic_utils.live_devices(config))
-      object.__setattr__(config, "num_target_devices", new_num_devices)
-
-      def calc_gbs(
-          per_device_batch_size, expansion_factor, num_devices, grad_accum_steps
-      ):
-        if per_device_batch_size < 1.0:
-          mbs_load = num_devices * (
-              expansion_factor if expansion_factor > 0 else 1
-          )
-        else:
-          mbs_load = int(
-              num_devices
-              * per_device_batch_size
-              * (expansion_factor if expansion_factor > 0 else 1)
-          )
-        mbs_train = int(num_devices * per_device_batch_size)
-        gbs_load = int(mbs_load * grad_accum_steps)
-        gbs_train = int(mbs_train * grad_accum_steps)
-        return gbs_load, gbs_train, mbs_train
-
-      # Update train batch sizes
-      gbs_load, gbs_train, mbs_train = calc_gbs(
-          config.per_device_batch_size,
-          config.expansion_factor_real_data,
-          new_num_devices,
-          config.gradient_accumulation_steps,
-      )
-      object.__setattr__(config, "global_batch_size_to_load", gbs_load)
-      object.__setattr__(config, "global_batch_size_to_train_on", gbs_train)
-      object.__setattr__(config, "micro_batch_size_to_train_on", mbs_train)
-
-      # Update eval batch sizes
-      gbs_load_eval, gbs_eval, mbs_eval = calc_gbs(
-          config.eval_per_device_batch_size,
-          config.expansion_factor_real_data,
-          new_num_devices,
-          1,
-      )
-      object.__setattr__(
-          config, "global_batch_size_to_load_eval", gbs_load_eval
-      )
-      object.__setattr__(config, "global_batch_size_to_eval_on", gbs_eval)
-      object.__setattr__(config, "micro_batch_size_to_eval_on", mbs_eval)
-
-      if config.enable_rampup_batch_size:
-        gbs_load_start = calc_gbs(
-            config.per_device_batch_size_start,
-            config.expansion_factor_real_data,
-            new_num_devices,
-            config.gradient_accumulation_steps,
-        )[0]
-        gbs_load_inc, _, _ = calc_gbs(
-            config.per_device_batch_size_increment,
-            config.expansion_factor_real_data,
-            new_num_devices,
-            config.gradient_accumulation_steps,
-        )
-        object.__setattr__(
-            config, "global_batch_size_to_load_start", gbs_load_start
-        )
-        object.__setattr__(
-            config, "global_batch_size_to_load_increment", gbs_load_inc
-        )
-
-        diff_batch_size = gbs_load - gbs_load_start
-        if gbs_load_inc > 0:
-          num_increments = diff_batch_size // gbs_load_inc
-          if num_increments > 0:
-            rampup_samples_per_increment = (
-                config.global_rampup_samples / num_increments
-            )
-            object.__setattr__(
-                config,
-                "rampup_samples_per_increment_to_load",
-                rampup_samples_per_increment,
-            )
-
-            total_rampup_steps = 0
-            current_batch_size = gbs_load_start
-            for _ in range(int(num_increments)):
-              steps_for_this_stage = (
-                  int(
-                      np.ceil(rampup_samples_per_increment / current_batch_size)
-                  )
-                  if current_batch_size > 0
-                  else 0
-              )
-              total_rampup_steps += steps_for_this_stage
-              current_batch_size += gbs_load_inc
+      elastic_utils.mutate_config_for_topology(config, elastic_manager)
       # Immediately cancel any in-flight background checkpoint saving operations on the existing manager
       existing_checkpoint_manager = python_vars.get("checkpoint_manager")
       if existing_checkpoint_manager is not None:
@@ -1251,26 +1147,8 @@ def train_loop(config, recorder, state=None):
   monitor_thread = None
 
   if config.elastic_enabled:
-    min_slices = config.num_slices
-
-    _logger.info(
-        "[*] Waiting for %d slices to be active at startup...", min_slices
-    )
-    all_devices = jax.devices()
-    slice_to_devices = elastic.get_slice_to_devices(all_devices)
-    elastic.wait_for_slices(
-        slice_count=min_slices,
-        slice_to_devices=slice_to_devices,
-        timeout=config.elastic_timeout_seconds,
-    )
-
-    _logger.info(
-        "[*] Pathways Elastic Training enabled. Initializing Pathways"
-        " Manager..."
-    )
-    elastic_manager = pathways_manager.Manager()
-    jax.config.update("jax_default_device", elastic_manager.default_device)
-    # Use currently active slices populated by Manager constructor
+    elastic_utils.ensure_elastic_manager_initialized(config)
+    elastic_manager = elastic_utils.elastic_manager
     _logger.info(
         "[*] Active slices at startup: %s", elastic_manager.active_slice_indices
     )
@@ -1281,7 +1159,7 @@ def train_loop(config, recorder, state=None):
         daemon=True,
     )
     monitor_thread.start()
-    elastic_utils.elastic_manager = elastic_manager
+    elastic_utils.mutate_config_for_topology(config, elastic_manager)
     devices = elastic_utils.live_devices(config)
   else:
     _logger.info("[*] Standard Non-Elastic Training.")
