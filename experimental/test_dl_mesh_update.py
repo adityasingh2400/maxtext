@@ -105,6 +105,5 @@ def main(argv):
     print(f"Batch from 2 slices (final): {batch['inputs'].shape}")
 
 if __name__ == "__main__":
-    main()if __name__ == "__main__":
     from absl import app
     app.run(main)
