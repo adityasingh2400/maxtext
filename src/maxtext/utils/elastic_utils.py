@@ -205,6 +205,12 @@ def mutate_config_for_topology(config, el_manager):
       config.dcn_parallelism[data_axis_idx] = new_slice_count
 
   # Recalculate num_target_devices and batch sizes for the new topology
+  # Wait for devices to connect safely
+  import time
+  while not jax.devices():
+      max_logging.log('mutate_config_for_topology: waiting for jax.devices() to be non-empty...')
+      time.sleep(2)
+
   new_num_devices = len([
       d for d in jax.devices() if getattr(d, "slice_index", 0) in el_manager.active_slice_indices
   ])
