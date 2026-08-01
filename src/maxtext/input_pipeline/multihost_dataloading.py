@@ -283,7 +283,7 @@ class RemoteIteratorWrapper:
     self.dummy_array = jax.device_put(self.dummy_array, self.cpu_sharding)
     # This is a proxy to a RemoteIterator running in a colocated process,
     # named "local_iterator" to match MultiHostDataLoadIterator's interface.
-    remote_iterator_cls = colocated_python.colocated_python_class(RemoteIterator)
+    remote_iterator_cls = RemoteIterator
     self.local_iterator = remote_iterator_cls(
         get_ds_fn,  # pyrefly: ignore[bad-argument-count]
         preprocessing_fn,

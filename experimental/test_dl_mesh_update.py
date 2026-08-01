@@ -3,6 +3,7 @@ import os
 
 import pathwaysutils
 import jax
+import jax.experimental.colocated_python
 
 
 import jax.numpy as jnp
@@ -57,8 +58,6 @@ class MockRecorder:
 
 def main(argv):
     pathwaysutils.initialize()
-    # Ensure JAX distributed is initialized (often needed for colocated sidecars to spin up properly)
-    jax.distributed.initialize()
 
     devices = jax.devices()
     print(f"Total devices: {len(devices)}")
