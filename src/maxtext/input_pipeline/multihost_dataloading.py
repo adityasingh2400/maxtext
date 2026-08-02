@@ -299,6 +299,17 @@ class RemoteIteratorWrapper:
   def reset(self):
     self.local_iterator.reset()  # pyrefly: ignore[missing-attribute]
 
+  def update_mesh(self, config, mesh):
+    self.cpu_mesh = _colocated_cpu_mesh(mesh)
+    self.tpu_sharding = get_input_data_sharding(config, mesh)
+    self.dummy_array = _make_dummy_global_array(self.global_shape, self.tpu_sharding)
+    # We must also update the internal global_shape inside RemoteIterator, if it uses it.
+    # RemoteIterator stores global_shape as self.global_shape! Wait! If global_batch_size changes, global_shape also changes!
+    new_global_shape = (config.global_batch_size_to_load, *self.global_shape[1:])
+    self.global_shape = new_global_shape
+    self.dummy_array = _make_dummy_global_array(new_global_shape, self.tpu_sharding)
+    self.local_iterator.global_shape = new_global_shape
+
   def __next__(self):
     out = self.local_iterator.get_next(self.dummy_array)  # pyrefly: ignore[missing-attribute]
     # use tree_map is out is a dict

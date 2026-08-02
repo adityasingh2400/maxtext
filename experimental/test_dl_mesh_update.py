@@ -36,13 +36,19 @@ class MockConfig:
         self.dcn_autoregressive_parallelism = 1
         self.logical_axis_rules = (('batch', ('dcn', 'ici')),)
         self.input_data_sharding_logical_axes = ['batch']
-
 def get_ds_fn(dataloading_host_index, dataloading_host_count):
     import numpy as np
     def gen():
         i = 0
+        from maxtext import max_logging
+        import sys
+        # Need to dynamically fetch the config from the main module because we are mocking
+        # multiple hosts in a single process.
+        main_module = sys.modules['__main__']
         while True:
-            yield {"inputs": np.ones((8, 4)) * i} # Yield batch size of 8 so it buffers natively
+            # We fetch exactly what the global batch is currently set to in the mock test
+            batch_size = main_module.config.global_batch_size_to_load
+            yield {"inputs": np.ones((batch_size, 4), dtype=np.float32) * i}
             i += 1
     return gen()
 
@@ -56,6 +62,7 @@ class MockRecorder:
             def __exit__(self, *args): pass
         return Ctx()
 
+config = MockConfig()
 def main(argv):
     pathwaysutils.initialize()
 
@@ -65,7 +72,7 @@ def main(argv):
         print("Need at least 4 devices for this test. Exiting.")
         return
 
-    config = MockConfig()
+    global config
     goodput.maybe_record_goodput = lambda a, b: MockRecorder().record_time()
     
     mesh_2_slice = Mesh(devices[:4], ("data",))

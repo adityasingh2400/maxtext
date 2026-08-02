@@ -52,6 +52,12 @@ class DataLoader:
       self.data_iterator_index = (self.data_iterator_index + 1) % len(self.data_iterator_list)
       self.data_iterator = self.data_iterator_list[self.data_iterator_index]
 
+  def update_mesh(self, config, mesh):
+    self.config = config
+    self.input_data_shardings = get_input_data_sharding(config, mesh)
+    if hasattr(self.data_iterator, "update_mesh"):
+      self.data_iterator.update_mesh(config, mesh)
+
   def load_next_batch_pre_sharding(self):
     """Loads the next batch w/o sharding. Can keep reusing the same batch for performance reasons."""
     with maybe_record_goodput(self.goodput_recorder, GoodputEvent.DATA_LOADING):
