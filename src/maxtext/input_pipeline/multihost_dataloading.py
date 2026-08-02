@@ -213,7 +213,7 @@ class RemoteIterator:
     def form_global_array_colocated_python(path, array, devices, global_shape, sharding):
       total_mesh_devices = len(sharding.mesh.devices.flat)
       try:
-        global_splits = np.split(array, total_mesh_devices, axis=0)
+        global_splits = np.split(array, len(devices), axis=0)
       except ValueError as array_split_error:
         raise ValueError(
             f"Unable to put to devices shape {array.shape} with "
