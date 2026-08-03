@@ -1,3 +1,93 @@
+
+import logging
+import concurrent.futures
+import copy
+from maxtext.utils import maxtext_utils
+from maxtext.utils import train_utils
+from maxtext.utils import sharding
+
+def _early_background_compiler(raw_config, recorder):
+    try:
+        import jax
+        _logger = logging.getLogger("maxtext")
+        
+        all_devices = jax.devices()
+        num_devices = len(all_devices)
+        devices_per_slice = getattr(raw_config.topology, "num_devices_per_slice", 0)
+        if not devices_per_slice:
+            if raw_config.num_slices and raw_config.num_slices > 1:
+                devices_per_slice = num_devices // raw_config.num_slices
+            else:
+                _logger.info("ELASTIC_TIME: Skipping early compilations, could not infer devices per slice.")
+                return
+
+        num_slices = num_devices // devices_per_slice
+        if num_slices <= 1:
+            _logger.info("ELASTIC_TIME: Skipping early compilations, num_slices <= 1.")
+            return
+
+        # Execute a dummy setup_train_loop for N devices to extract abstract models & states
+        _logger.info("ELASTIC_TIME: Starting EARLY background compilation fallbacks prior to wait_for_slices.")
+        config = copy.deepcopy(raw_config)
+        import flax.linen as nn
+        from maxtext.trainers.pre_train.train_step import train_step, eval_step
+        
+        # We only compile for N-1, N-2 slices to avoid overloading compilation cache
+        for fallback_n in range(max(1, num_slices - 3), num_slices):
+            _logger.info("ELASTIC_TIME: Compiling early fallback for %d slices...", fallback_n)
+            fb_devices = all_devices[: fallback_n * devices_per_slice]
+            
+            fb_config = copy.deepcopy(config)
+            fb_config.num_slices = fallback_n
+            
+            # Reconstruct variables for the new topology
+            fb_mesh = maxtext_utils.get_mesh_from_config(fb_config, fb_devices)
+            
+            try:
+                # We do a lightweight setup_train_loop inside a deepcopy config 
+                # strictly generating abstract parameters:
+                setup_results = train_utils.setup_train_loop(fb_config, recorder, devices=fb_devices)
+                jit_model = setup_results[3]
+                state_mesh_shardings = setup_results[2]
+                state = setup_results[-1]
+                
+                p_train_fallback, _ = train_utils.jit_train_and_eval_step(
+                    fb_config,
+                    jit_model,
+                    fb_mesh,
+                    state,
+                    state_mesh_shardings,
+                    train_step,
+                    eval_step,
+                    None,
+                    None,
+                )
+                
+                data_sharding = sharding.get_input_data_sharding(fb_config, fb_mesh, rules=fb_config.logical_axis_rules)
+                abstract_batch_spec = maxtext_utils.get_shaped_batch(fb_config, batch_sharding=data_sharding)
+                
+                if isinstance(jit_model, nn.Module) or fb_config.enable_diloco:
+                    init_rng = jax.random.PRNGKey(0)
+                    nextrng = jax.jit(
+                        jax.random.fold_in,
+                        out_shardings=jax.sharding.NamedSharding(
+                            fb_mesh, jax.sharding.PartitionSpec()
+                        ),
+                    )(init_rng, 0)
+                    step_rng_args = (nextrng,)
+                else:
+                    step_rng_args = ()
+                    
+                p_train_fallback.lower(state, abstract_batch_spec, *step_rng_args).compile()
+                _logger.info("ELASTIC_TIME: Successfully cached compiled fallback for %d slices.", fallback_n)
+            except Exception as inner_e:
+                _logger.warning("ELASTIC_TIME: Failed early compilation for %d slices: %s", fallback_n, str(inner_e))
+                
+    except Exception as e:
+        import traceback
+        _logger.warning("FAILED early background compilation: %s", str(e))
+        traceback.print_exc()
+
 import time
 # Copyright 2023–2026 Google LLC
 #
@@ -1585,7 +1675,11 @@ def main(argv: Sequence[str]) -> None:
   config, recorder = initialize(argv)
   record_goodput(recorder, RECORD_JOB_START_TIME)
   train_func = get_train_func(config, recorder, argv)
-  with maybe_monitor_goodput(config):
+  with maybe_monitor_goodput(config):    
+    if config.elastic_enabled:
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        executor.submit(_early_background_compiler, config, recorder)
+
     train_func()
 
 
