@@ -1116,6 +1116,34 @@ def recover(
       _logger.info(
           "Recovery complete! Resuming safely at step %d...", restored_step
       )
+      if "prefetched_batch_future" in python_vars and p_train_step is not None:
+          _logger.info('ELASTIC_TIME: Starting concurrent JIT compile...')
+          try:
+            # We construct a dummy batch matching the exact abstract shapes Grain will yield
+            # so that XLA can hydrate the cache-hit and JIT compile in the background
+            abstract_batch_spec = jax.tree.map(
+                lambda spec: jax.ShapeDtypeStruct(spec.shape, spec.dtype), 
+                data_iterator.element_spec
+            )
+            
+            # Step RNG args must be passed explicitly to lower()
+            if isinstance(model, nn.Module) or config.enable_diloco:
+                nextrng = jax.jit(
+                    jax.random.fold_in,
+                    out_shardings=jax.sharding.NamedSharding(
+                        mesh, jax.sharding.PartitionSpec()
+                    ),
+                )(init_rng, restored_step)
+                step_rng_args = (nextrng,)
+            else:
+                step_rng_args = ()
+                
+            # p_train_step takes (state, batch, *kwargs).
+            # lower() returns a Lowered, which we call .compile() on to trigger XLA blocking in C++.
+            # We don't block Python, but we let JAX compile the program in the backend.
+            p_train_step.lower(python_vars["state"], abstract_batch_spec, *step_rng_args).compile()
+          except Exception as e:
+            _logger.info("Concurrent JIT compile failed (will fallback to lazy compile): %s", e)
       break
 
     except pathways_manager.ScaleUpSignalError as e:
