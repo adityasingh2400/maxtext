@@ -701,7 +701,10 @@ def training_loop_iteration(
     elastic_utils.maybe_elastic_scale_up(config, checkpoint_manager)
 
   with jax.profiler.StepTraceAnnotation("train", step_num=step):
-    example_batch = data_loader.load_next_batch(rampup_manager=rampup_manager)
+    if "prefetched_batch_future" in python_vars:
+      example_batch = python_vars.pop("prefetched_batch_future").result()
+    else:
+      example_batch = data_loader.load_next_batch(rampup_manager=rampup_manager)
     # DiLoCo's inner step takes the rng like the Linen step does.
     if isinstance(model, nn.Module) or config.enable_diloco:
       # pylint: disable=not-callable
@@ -908,11 +911,41 @@ def recover(
           jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
       )
 
+
       params_shardings, state_mesh_shardings = (
           sharding.maybe_update_params_sharding_with_opt(
               config, state_mesh_shardings
           )
       )
+
+      # -----------------------------------------------------------------------
+      # START EARLY DATALOADING (Prefetching)
+      early_restored_step = 0
+      if active_state is not None:
+        try:
+          if hasattr(active_state, "step"):
+            step_val = active_state.step
+            early_restored_step = int(getattr(step_val, "value", step_val))
+          elif hasattr(active_state, "optimizer") and hasattr(active_state.optimizer, "step"):
+            step_val = active_state.optimizer.step
+            early_restored_step = int(getattr(step_val, "value", step_val))
+        except Exception:
+          early_restored_step = 0
+      else:
+        early_restored_step = snapshot_mgr.latest.step if (snapshot_mgr and snapshot_mgr.latest) else 0
+
+      if checkpoint_manager is not None:
+        data_iterator.restore_state(early_restored_step)
+
+      def _prefetch():
+        import maxtext.common.utils as logger
+        logger.info('ELASTIC_TIME: Starting prefetch thread...')
+        return data_loader.load_next_batch(rampup_manager=rampup_manager)
+      import concurrent.futures
+      prefetch_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+      python_vars["prefetched_batch_future"] = prefetch_executor.submit(_prefetch)
+      # END EARLY DATALOADING (Prefetching)
+      # -----------------------------------------------------------------------
 
       # 3. Re-compile train and eval steps for the NEW mesh
       if isinstance(model, nn.Module):
@@ -1073,39 +1106,10 @@ def recover(
       jax_device_state["p_train_step"] = p_train_step
       jax_device_state["p_eval_step"] = p_eval_step
 
-      # Explicitly delete old dataloader and data_iterator to release colocated python resources
-      for k in ["data_iterator", "eval_data_iterator", "data_loader"]:
-        if k in python_vars:
-          del python_vars[k]
-      import gc
-      gc.collect()
-
-      from maxtext.input_pipeline.input_pipeline_interface import create_data_iterator
-      from maxtext.common.data_loader import create_dataloader
-
-      new_data_iter, new_eval_iter = create_data_iterator(config, mesh)
-      context_parallel_size = mesh.shape.get(config.context_sharding, 1)
-      with jax.set_mesh(mesh):
-        if context_parallel_size > 1 and config.context_parallel_load_balance:
-          from maxtext.utils.maxtext_utils import get_reorder_callable
-          from maxtext.common.constants import ReorderStrategy
-          reorder_strategy = ReorderStrategy.STRIPED if config.packing and config.context_parallel_strategy.lower() == "ring" else ReorderStrategy.DUAL_CHUNK_SWAP
-          reorder_strategy = config.context_parallel_reorder_strategy if config.context_parallel_reorder_strategy != ReorderStrategy.AUTO else reorder_strategy
-          reorder_fn = get_reorder_callable(context_parallel_size, config.shard_mode, reorder_strategy, config.hardware)
-          new_data_iter = map(reorder_fn, new_data_iter)
-          if new_eval_iter:
-            new_eval_iter = map(reorder_fn, new_eval_iter)
-
-      _logger.info('ELASTIC_TIME [7]: Starting create_dataloader: %f', time.time())
-      new_data_loader = create_dataloader(config, mesh, new_data_iter, recorder, rampup_manager)
-      if checkpoint_manager is not None:
-        new_data_iter.restore_state(restored_step)
-      _logger.info('ELASTIC_TIME [8]: Finished new_data_iter.restore_state: %f', time.time())
-
       python_vars["step"] = restored_step
-      python_vars["data_loader"] = new_data_loader
-      python_vars["data_iterator"] = new_data_iter
-      python_vars["eval_data_iterator"] = new_eval_iter
+      python_vars["data_loader"] = data_loader
+      python_vars["data_iterator"] = data_iterator
+      python_vars["eval_data_iterator"] = eval_data_iterator
       python_vars["checkpoint_manager"] = checkpoint_manager
       python_vars["rampup_manager"] = rampup_manager
       python_vars["last_step_completion"] = datetime.datetime.now()
