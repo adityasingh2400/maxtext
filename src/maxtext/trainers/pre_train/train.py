@@ -1674,12 +1674,13 @@ def get_train_func(config, recorder, argv):
 def main(argv: Sequence[str]) -> None:
   config, recorder = initialize(argv)
   record_goodput(recorder, RECORD_JOB_START_TIME)
+  
+  if config.elastic_enabled:
+      executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+      executor.submit(_early_background_compiler, config, recorder)
+      
   train_func = get_train_func(config, recorder, argv)
-  with maybe_monitor_goodput(config):    
-    if config.elastic_enabled:
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        executor.submit(_early_background_compiler, config, recorder)
-
+  with maybe_monitor_goodput(config):
     train_func()
 
 
