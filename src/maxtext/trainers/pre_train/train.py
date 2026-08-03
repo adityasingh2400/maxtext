@@ -13,7 +13,10 @@ def _early_background_compiler(raw_config, recorder):
         
         all_devices = jax.devices()
         num_devices = len(all_devices)
-        devices_per_slice = getattr(raw_config.topology, "num_devices_per_slice", 0)
+        
+        topology = getattr(raw_config, "topology", None)
+        devices_per_slice = getattr(topology, "num_devices_per_slice", 0) if topology else 0
+
         if not devices_per_slice:
             if raw_config.num_slices and raw_config.num_slices > 1:
                 devices_per_slice = num_devices // raw_config.num_slices
