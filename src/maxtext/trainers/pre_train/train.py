@@ -1121,7 +1121,7 @@ def recover(
           try:
             # We construct a dummy batch matching the exact abstract shapes Grain will yield
             # so that XLA can hydrate the cache-hit and JIT compile in the background
-            from maxtext.utils import maxtext_utils, sharding
+            from maxtext.utils import maxtext_utils
             # The Grain iterators are wrapped in RemoteIteratorWrapper which has no element_spec.
             # Instead, we directly query the deterministic static input shape constraints:
             data_sharding = sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules)
