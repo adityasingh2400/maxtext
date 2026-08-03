@@ -938,8 +938,7 @@ def recover(
         data_iterator.restore_state(early_restored_step)
 
       def _prefetch():
-        import maxtext.common.utils as logger
-        logger.info('ELASTIC_TIME: Starting prefetch thread...')
+        _logger.info('ELASTIC_TIME: Starting prefetch thread...')
         return data_loader.load_next_batch(rampup_manager=rampup_manager)
       import concurrent.futures
       prefetch_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
