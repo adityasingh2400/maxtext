@@ -1,3 +1,4 @@
+import time
 # Copyright 2023–2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -717,7 +718,9 @@ def training_loop_iteration(
       with jax.set_mesh(mesh), nn_partitioning.axis_rules(logical_axis_rules_for_train):
         if shard_optimizer_over_data and isinstance(model, nn.Module):
           state = sharding.maybe_shard_with_name(state, state_mesh_shardings, shard_mode)
+        _logger.info('ELASTIC_TIME [10]: Starting train step iteration: %f', time.time())
         state, metrics = p_train_step(state, example_batch, *step_rng_args)
+        _logger.info('ELASTIC_TIME [11]: Finished train step iteration: %f', time.time())
         replicated_sharding = jax.sharding.NamedSharding(
             mesh, jax.sharding.PartitionSpec()
         )
@@ -856,6 +859,7 @@ def recover(
           slice_to_devices=elastic_manager.slice_to_devices,
           timeout=config.elastic_timeout_seconds,
       )
+      _logger.info('ELASTIC_TIME [2]: Waiting for slices finished: %f', time.time())
       elastic_manager.active_slice_indices = all_active_slices
       elastic_manager.inactive_slice_indices = (
           elastic_manager.all_slice_indices - elastic_manager.active_slice_indices
@@ -898,6 +902,7 @@ def recover(
           restore_checkpoint=False,
           checkpoint_manager=existing_checkpoint_manager,
       )
+      _logger.info('ELASTIC_TIME [3]: setup_train_loop finished: %f', time.time())
       init_rng = jax.device_put(
           init_rng,
           jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
@@ -1015,7 +1020,9 @@ def recover(
               "opt_state": state.opt_state,
           }
           replicated_abstract_dict = train_utils.replicate_single_device_sharded_arrays(abstract_dict)
+          _logger.info('ELASTIC_TIME [5]: Starting snapshot_mgr.load: %f', time.time())
           restored_dict = snapshot_mgr.load(replicated_abstract_dict)
+          _logger.info('ELASTIC_TIME [6]: Finished snapshot_mgr.load: %f', time.time())
           restored_dict = train_utils.restore_original_shardings(restored_dict, abstract_dict)
           restored_state = state.replace(
               step=restored_dict["step"],
@@ -1035,7 +1042,9 @@ def recover(
           if opt_state is not None:
             abstract_dict["optimizer"] = nnx.to_pure_dict(opt_state)
           replicated_abstract_dict = train_utils.replicate_single_device_sharded_arrays(abstract_dict)
+          _logger.info('ELASTIC_TIME [5]: Starting snapshot_mgr.load: %f', time.time())
           restored_dict = snapshot_mgr.load(replicated_abstract_dict)
+          _logger.info('ELASTIC_TIME [6]: Finished snapshot_mgr.load: %f', time.time())
           restored_dict = train_utils.restore_original_shardings(restored_dict, abstract_dict)
           if hasattr(state, "model") and "model" in restored_dict:
             nnx.update(state.model, restored_dict["model"])
@@ -1087,9 +1096,11 @@ def recover(
           if new_eval_iter:
             new_eval_iter = map(reorder_fn, new_eval_iter)
 
+      _logger.info('ELASTIC_TIME [7]: Starting create_dataloader: %f', time.time())
       new_data_loader = create_dataloader(config, mesh, new_data_iter, recorder, rampup_manager)
       if checkpoint_manager is not None:
         new_data_iter.restore_state(restored_step)
+      _logger.info('ELASTIC_TIME [8]: Finished new_data_iter.restore_state: %f', time.time())
 
       python_vars["step"] = restored_step
       python_vars["data_loader"] = new_data_loader
@@ -1422,7 +1433,9 @@ def train_loop(config, recorder, state=None):
 
           # Slice Failure Recovery
           try:
+            _logger.info('ELASTIC_TIME [1]: Starting recover call: %f', time.time())
             recover(jax_device_state, python_vars, immutable_data)
+            _logger.info('ELASTIC_TIME [9]: Recover call finished: %f', time.time())
           except Exception as recovery_err:
             _logger.exception("Error during recovery. Re-raising.")
             raise recovery_err
