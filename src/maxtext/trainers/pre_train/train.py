@@ -970,76 +970,83 @@ def recover(
         )
 
       # 4. Restore TrainState from host snapshot or active state
+      resharded = False
       if active_state is not None:
-        _logger.info(
-            "[*] Resharding active state directly (device-to-device)..."
-        )
-        if isinstance(model, nn.Module):
-          abstract_dict = {
-              "step": state.step,
-              "params": state.params,
-              "opt_state": state.opt_state,
-          }
-          active_dict = {
-              "step": active_state.step,
-              "params": active_state.params,
-              "opt_state": active_state.opt_state,
-          }
-          restored_dict = jax.device_put(
-              active_dict, jax.tree.map(lambda x: x.sharding, abstract_dict)
+        try:
+          _logger.info(
+              "[*] Resharding active state directly (device-to-device)..."
           )
-          restored_state = state.replace(
-              step=restored_dict["step"],
-              params=restored_dict["params"],
-              opt_state=restored_dict["opt_state"],
-          )
-          restored_step = int(restored_state.step)
-        else:
-          model_state = (
-              nnx.state(state.model) if hasattr(state, "model") else state
-          )
-          opt_state = (
-              nnx.state(state.optimizer)
-              if hasattr(state, "optimizer")
-              else None
-          )
-          abstract_dict = {"model": nnx.to_pure_dict(model_state)}
-          if opt_state is not None:
-            abstract_dict["optimizer"] = nnx.to_pure_dict(opt_state)
+          if isinstance(model, nn.Module):
+            abstract_dict = {
+                "step": state.step,
+                "params": state.params,
+                "opt_state": state.opt_state,
+            }
+            active_dict = {
+                "step": active_state.step,
+                "params": active_state.params,
+                "opt_state": active_state.opt_state,
+            }
+            restored_dict = jax.device_put(
+                active_dict, jax.tree.map(lambda x: x.sharding, abstract_dict)
+            )
+            restored_state = state.replace(
+                step=restored_dict["step"],
+                params=restored_dict["params"],
+                opt_state=restored_dict["opt_state"],
+            )
+            restored_step = int(restored_state.step)
+          else:
+            model_state = (
+                nnx.state(state.model) if hasattr(state, "model") else state
+            )
+            opt_state = (
+                nnx.state(state.optimizer)
+                if hasattr(state, "optimizer")
+                else None
+            )
+            abstract_dict = {"model": nnx.to_pure_dict(model_state)}
+            if opt_state is not None:
+              abstract_dict["optimizer"] = nnx.to_pure_dict(opt_state)
 
-          act_model_state = (
-              nnx.state(active_state.model)
-              if hasattr(active_state, "model")
-              else active_state
-          )
-          act_opt_state = (
-              nnx.state(active_state.optimizer)
-              if hasattr(active_state, "optimizer")
-              else None
-          )
-          active_dict = {"model": nnx.to_pure_dict(act_model_state)}
-          if act_opt_state is not None:
-            active_dict["optimizer"] = nnx.to_pure_dict(act_opt_state)
+            act_model_state = (
+                nnx.state(active_state.model)
+                if hasattr(active_state, "model")
+                else active_state
+            )
+            act_opt_state = (
+                nnx.state(active_state.optimizer)
+                if hasattr(active_state, "optimizer")
+                else None
+            )
+            active_dict = {"model": nnx.to_pure_dict(act_model_state)}
+            if act_opt_state is not None:
+              active_dict["optimizer"] = nnx.to_pure_dict(act_opt_state)
 
-          restored_dict = jax.device_put(
-              active_dict, jax.tree.map(lambda x: x.sharding, abstract_dict)
+            restored_dict = jax.device_put(
+                active_dict, jax.tree.map(lambda x: x.sharding, abstract_dict)
+            )
+            if hasattr(state, "model") and "model" in restored_dict:
+              nnx.update(state.model, restored_dict["model"])
+            if hasattr(state, "optimizer") and "optimizer" in restored_dict:
+              nnx.update(state.optimizer, restored_dict["optimizer"])
+            restored_state = state
+            try:
+              if hasattr(state, "optimizer") and hasattr(state.optimizer, "step"):
+                step_val = state.optimizer.step
+                restored_step = int(getattr(step_val, "value", step_val))
+            except Exception:
+              restored_step = 0
+          _logger.info(
+              "Resharding complete. Retrying. Slices used: %s",
+              elastic_manager.active_slice_indices,
           )
-          if hasattr(state, "model") and "model" in restored_dict:
-            nnx.update(state.model, restored_dict["model"])
-          if hasattr(state, "optimizer") and "optimizer" in restored_dict:
-            nnx.update(state.optimizer, restored_dict["optimizer"])
-          restored_state = state
-          try:
-            if hasattr(state, "optimizer") and hasattr(state.optimizer, "step"):
-              step_val = state.optimizer.step
-              restored_step = int(getattr(step_val, "value", step_val))
-          except Exception:
-            restored_step = 0
-        _logger.info(
-            "Resharding complete. Retrying. Slices used: %s",
-            elastic_manager.active_slice_indices,
-        )
-      else:
+          resharded = True
+        except Exception as e:
+          _logger.warning("Device-to-device resharding failed (DATA_LOSS). Falling back to snapshot: %s", str(e))
+          resharded = False
+
+      if not resharded:
         if snapshot_mgr.latest is None:
           raise RuntimeError(
               "No snapshots available to restore from. Cannot recover."
