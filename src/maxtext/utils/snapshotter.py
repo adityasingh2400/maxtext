@@ -41,6 +41,9 @@ class Snapshotter(BaseSnapshotter):
     split_state = jax.tree.map(self._split_leaf, state)
     super().save(step, split_state)
 
+  def join(self) -> None:
+    self._queue.join()
+
   def load(
       self,
       abstract_state: tree_types.PyTree,
