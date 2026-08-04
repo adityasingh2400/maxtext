@@ -58,6 +58,11 @@ jobs:
     outputs:
       run_tests: ${{ steps.check.outputs.run_tests }}
       run_notebooks: ${{ steps.check.outputs.run_notebooks }}
+      run_pretrain_tests: ${{ steps.check.outputs.run_pretrain_tests }}
+      run_posttrain_tests: ${{ steps.check.outputs.run_posttrain_tests }}
+      run_pathways_tests: ${{ steps.check.outputs.run_pathways_tests }}
+      run_inference_tests: ${{ steps.check.outputs.run_inference_tests }}
+      run_gpu_tests: ${{ steps.check.outputs.run_gpu_tests }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -67,10 +72,20 @@ jobs:
       - name: Check for Code Changes
         id: check
         run: |
+          set_all_flags() {
+            local val="$1"
+            echo "run_tests=$val" >> $GITHUB_OUTPUT
+            echo "run_notebooks=$val" >> $GITHUB_OUTPUT
+            echo "run_pretrain_tests=$val" >> $GITHUB_OUTPUT
+            echo "run_posttrain_tests=$val" >> $GITHUB_OUTPUT
+            echo "run_pathways_tests=$val" >> $GITHUB_OUTPUT
+            echo "run_inference_tests=$val" >> $GITHUB_OUTPUT
+            echo "run_gpu_tests=$val" >> $GITHUB_OUTPUT
+          }
+
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "Not a pull request, running all tests"
-            echo "run_tests=true" >> $GITHUB_OUTPUT
-            echo "run_notebooks=true" >> $GITHUB_OUTPUT
+            set_all_flags "true"
             exit 0
           fi
 
@@ -82,56 +97,55 @@ jobs:
 
           if [ -z "$CHANGED_FILES" ]; then
             echo "No files detected or diff failed. Running everything as a fail-safe."
-            echo "run_tests=true" >> $GITHUB_OUTPUT
-            echo "run_notebooks=true" >> $GITHUB_OUTPUT
+            set_all_flags "true"
             exit 0
           fi
-
-          # default to running everything if something goes wrong with the checks
-          echo "run_tests=true" >> $GITHUB_OUTPUT
-          echo "run_notebooks=true" >> $GITHUB_OUTPUT
 
           # 1. Check if only documentation files (.md) were changed
           if ! echo "$CHANGED_FILES" | grep -v -E '\.md$' > /dev/null; then
             echo "Documentation-only files changed, skipping all tests and notebooks."
-            echo "run_tests=false" >> $GITHUB_OUTPUT
-            echo "run_notebooks=false" >> $GITHUB_OUTPUT
+            set_all_flags "false"
             exit 0
           fi
 
           # 2. Check if dependencies or Github workflows were changed
           if echo "$CHANGED_FILES" | grep -E '(^|/)(src/dependencies/|\.github/workflows/)' > /dev/null; then
             echo "Core files (dependencies, workflows) changed, enabling all tests and notebooks."
-            echo "run_tests=true" >> $GITHUB_OUTPUT
-            # TODO: Temporarily disabled because notebook jobs are blocked; revert to "run_notebooks=true" after the fix is merged.
-            echo "run_notebooks=false" >> $GITHUB_OUTPUT
+            set_all_flags "true"
             exit 0
           fi
 
-          # 3. Check if post-training files were changed
-          if echo "$CHANGED_FILES" | grep -E 'src/maxtext/trainers/post_train/' > /dev/null; then
+          # 3. Check if ONLY post-training files were changed
+          if echo "$CHANGED_FILES" | grep -E '(src/maxtext/trainers/post_train/|tests/post_training/)' > /dev/null && \
+             ! echo "$CHANGED_FILES" | grep -v -E '(src/maxtext/trainers/post_train/|tests/post_training/|\.md$)' > /dev/null; then
+            echo "Only post-training files changed, enabling post-training tests only."
             echo "run_tests=true" >> $GITHUB_OUTPUT
             echo "run_notebooks=true" >> $GITHUB_OUTPUT
+            echo "run_posttrain_tests=true" >> $GITHUB_OUTPUT
+            echo "run_pretrain_tests=false" >> $GITHUB_OUTPUT
+            echo "run_pathways_tests=false" >> $GITHUB_OUTPUT
+            echo "run_inference_tests=false" >> $GITHUB_OUTPUT
+            echo "run_gpu_tests=false" >> $GITHUB_OUTPUT
             exit 0
           fi
 
-          # 4. Check for source code changes (anything not .md and not .ipynb)
-          if echo "$CHANGED_FILES" | grep -v -E '\.(md|ipynb)$' > /dev/null; then
-            echo "Source code changed, enabling unit tests."
+          # 4. Check if ONLY inference files were changed
+          if echo "$CHANGED_FILES" | grep -E '(src/maxtext/inference/|tests/inference/)' > /dev/null && \
+             ! echo "$CHANGED_FILES" | grep -v -E '(src/maxtext/inference/|tests/inference/|\.md$)' > /dev/null; then
+            echo "Only inference files changed, enabling inference tests only."
             echo "run_tests=true" >> $GITHUB_OUTPUT
-          else
-            echo "No source code changes (only notebook/doc), skipping unit tests."
-            echo "run_tests=false" >> $GITHUB_OUTPUT
+            echo "run_notebooks=false" >> $GITHUB_OUTPUT
+            echo "run_inference_tests=true" >> $GITHUB_OUTPUT
+            echo "run_pretrain_tests=false" >> $GITHUB_OUTPUT
+            echo "run_posttrain_tests=false" >> $GITHUB_OUTPUT
+            echo "run_pathways_tests=false" >> $GITHUB_OUTPUT
+            echo "run_gpu_tests=false" >> $GITHUB_OUTPUT
+            exit 0
           fi
 
-          # 5. Check for notebook (.ipynb) changes
-          if echo "$CHANGED_FILES" | grep '\.ipynb$' > /dev/null; then
-            echo "Notebook files changed, enabling notebook run."
-            echo "run_notebooks=true" >> $GITHUB_OUTPUT
-          else
-            echo "No notebook changes, skipping notebook run."
-            echo "run_notebooks=false" >> $GITHUB_OUTPUT
-          fi
+          # 5. Default fallback: run all domain suites
+          echo "General source changes detected, enabling all domain suites."
+          set_all_flags "true"
 
   code_quality_check:
     uses: ./.github/workflows/code_quality.yml
@@ -234,10 +248,11 @@ jobs:
 
   gpu-tests:
     name: ${{ matrix.flavor || 'GPU' }} tests
-    needs: [gate_test_run]
+    needs: [gate_test_run, analyze_code_changes]
     if: |
       always() &&
-      needs.gate_test_run.result == 'success'
+      needs.gate_test_run.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_gpu_tests == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -267,10 +282,11 @@ jobs:
       maxtext_sha: ${{ needs.gate_test_run.outputs.maxtext_sha }}
 
   maxtext_tpu_pathways_unit_tests:
-    needs: [gate_test_run]
+    needs: [gate_test_run, analyze_code_changes]
     if: |
       always() &&
-      needs.gate_test_run.result == 'success'
+      needs.gate_test_run.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_pathways_tests == 'true'
     uses: ./.github/workflows/run_pathways_tests.yml
     strategy:
         fail-fast: false
@@ -292,10 +308,11 @@ jobs:
       worker_group: ${{ matrix.group }}
 
   maxtext_tpu_pathways_integration_tests:
-    needs: [gate_test_run]
+    needs: [gate_test_run, analyze_code_changes]
     if: |
       always() &&
-      needs.gate_test_run.result == 'success'
+      needs.gate_test_run.result == 'success' &&
+      needs.analyze_code_changes.outputs.run_pathways_tests == 'true'
     uses: ./.github/workflows/run_pathways_tests.yml
     strategy:
         fail-fast: false
