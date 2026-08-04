@@ -212,6 +212,25 @@ class YarnRotaryEmbeddingTest(unittest.TestCase):
     outputs = layer(inputs, position=position)
     self.assertEqual(outputs.shape, (1, 2, 1, 4))
 
+    # Compare against default implementation (pairwise=False, interleave=True)
+    default_layer = embeddings.YarnRotaryEmbedding(
+        embedding_dims=4,
+        mesh=self.mesh,
+        max_position_embeddings=16384,
+        original_max_position_embeddings=4096,
+        interleave=True,
+        pairwise=False,
+        rngs=self.rngs,
+    )
+    default_outputs = default_layer(inputs, position=position)
+    # Default YaRN RoPE returns concatenated layout [real0, real1, imag0, imag1];
+    # pairwise=True returns interleaved layout [real0, imag0, real1, imag1].
+    # Convert default concatenated layout to interleaved layout for comparison.
+    expected_interleaved = jnp.stack(
+        [default_outputs[..., :2], default_outputs[..., 2:]], axis=-1
+    ).reshape(default_outputs.shape)
+    np.testing.assert_allclose(outputs, expected_interleaved, atol=1e-5)
+
     # Output with pairwise=True should match default interleaved YaRN RoPE
     expected = jnp.array([[[[1.0, 1.0, 1.0, 1.0]], [[-0.300781, 1.38281, 0.996094, 1.00781]]]])
     np.testing.assert_allclose(outputs, expected, atol=1e-5)
@@ -279,6 +298,24 @@ class YarnRotaryEmbeddingTest(unittest.TestCase):
     position = jnp.array([[0, 1]])
     outputs = layer(inputs, position=position)
     self.assertEqual(outputs.shape, (1, 2, 1, 4))
+
+    # Compare against default implementation (pairwise=False, interleave=True)
+    default_layer = embeddings.YarnRotaryEmbedding(
+        embedding_dims=4,
+        mesh=self.mesh,
+        max_position_embeddings=16384,
+        original_max_position_embeddings=4096,
+        interleave=True,
+        pairwise=False,
+        shard_mode=maxtext_utils.ShardMode.EXPLICIT,
+        rngs=self.rngs,
+    )
+    default_outputs = default_layer(inputs, position=position)
+    # Convert default concatenated layout to interleaved layout for comparison
+    expected_interleaved = jnp.stack(
+        [default_outputs[..., :2], default_outputs[..., 2:]], axis=-1
+    ).reshape(default_outputs.shape)
+    np.testing.assert_allclose(outputs, expected_interleaved, atol=1e-5)
 
     # Output should match default interleaved YaRN RoPE
     expected = jnp.array([[[[1.0, 1.0, 1.0, 1.0]], [[-0.300781, 1.38281, 0.996094, 1.00781]]]])

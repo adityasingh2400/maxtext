@@ -1808,7 +1808,12 @@ class YarnRope(BaseModel):
   )
   rope_pairwise: bool = Field(
       False,
-      description="Keep rank-5 pair tensor intact and return interleaved RoPE.",
+      description=(
+          "Keep rank-5 pair tensor intact "
+          "[batch_size, sequence_length, num_heads, half_dim, 2] "
+          "where half_dim represents the independent 2D rotation planes "
+          "and 2 represents the real/imag coordinates, returning interleaved RoPE."
+      ),
   )
 
   @model_validator(mode="after")

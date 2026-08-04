@@ -309,7 +309,7 @@ To run MMLU benchmarks and validate the model's performance, follow the instruct
 To optimize YaRN Rotary Position Embedding (RoPE) performance, you can enable pairwise RoPE.
 
 *   **Flag**: `rope_pairwise` (default: `False`)
-*   **Description**: When set to `True`, it keeps the rank-5 pair tensor intact and returns interleaved RoPE, avoiding complex number creation and some tensor reshaping.
+*   **Description**: When set to `True`, it keeps the rank-5 pair tensor intact (shape `[batch_size, sequence_length, num_heads, half_dim, 2]`, where `half_dim` represents the independent 2D rotation planes and `2` contains `[real, imag]` coordinates) and returns interleaved RoPE, avoiding complex number creation and some tensor reshaping.
 *   **Constraint**: `rope_pairwise=True` requires `rope_interleave=True`.
 
 ## Supported MoE strategy
