@@ -3213,6 +3213,8 @@ class MaxTextConfig(
       )
     if self.elastic_enabled and not self.enable_single_controller:
       raise ValueError("Elastic training is only supported with Pathways (`enable_single_controller=True`).")
+    if self.elastic_enabled and self.elastic_backup_kind == "snapshot" and self.dataset_type != DatasetType.GRAIN:
+      raise ValueError("Elasticity with snapshotting is currently only supported when using Grain data pipelines (dataset_type=grain) since iterator state restoration is a Grain-only feature.")
     if self.colocated_python_data_input and not self.enable_single_controller:
       raise ValueError(
           "Colocated python data input is only supported with Pathways (single"

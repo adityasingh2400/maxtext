@@ -1031,8 +1031,7 @@ def recover(
 
       if snapshot_mgr and getattr(snapshot_mgr, "_latest_snapshot", None):
         early_data_iterator_state = snapshot_mgr._latest_snapshot[0].pop("data_iterator_state", None)
-        if early_data_iterator_state is not None:
-          data_iterator.set_state(early_data_iterator_state)
+        data_iterator.set_state(early_data_iterator_state)
 
       def _prefetch():
         _logger.info('ELASTIC_TIME: Starting prefetch thread...')
