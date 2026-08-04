@@ -885,8 +885,6 @@ def training_loop_iteration(
       state_dict = {"model": nnx.to_pure_dict(model_state)}
       if opt_state is not None:
         state_dict["optimizer"] = nnx.to_pure_dict(opt_state)
-    if python_vars.get("data_iterator") is not None:
-      state_dict["data_iterator_state"] = python_vars["data_iterator"].get_state()
     state_dict = train_utils.replicate_single_device_sharded_arrays(state_dict)
     snapshot_mgr.save(step, state_dict)
 
@@ -1456,8 +1454,6 @@ def train_loop(config, recorder, state=None):
       state_dict = {"model": nnx.to_pure_dict(model_state)}
       if opt_state is not None:
         state_dict["optimizer"] = nnx.to_pure_dict(opt_state)
-    if data_iterator is not None:
-      state_dict["data_iterator_state"] = data_iterator.get_state()
     state_dict = train_utils.replicate_single_device_sharded_arrays(state_dict)
     snapshot_mgr.save(start_step, state_dict)
     # Block on the first snapshot at startup to guarantee it is secured before training begins
