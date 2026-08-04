@@ -33,7 +33,6 @@ def _early_background_compiler(raw_config, recorder):
         _logger.info("ELASTIC_TIME: Starting EARLY background compilation fallbacks prior to wait_for_slices.")
         config = copy.deepcopy(raw_config)
         import flax.linen as nn
-        from maxtext.trainers.pre_train.train_step import train_step, eval_step
         
         # We only compile for N-1, N-2 slices to avoid overloading compilation cache
         for fallback_n in range(max(1, num_slices - 3), num_slices):
