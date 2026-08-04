@@ -300,14 +300,27 @@ class RemoteIteratorWrapper:
     self.local_iterator.reset()  # pyrefly: ignore[missing-attribute]
 
   def update_mesh(self, config, mesh):
+    from jax.sharding import PartitionSpec, NamedSharding
+    import jax.numpy as jnp
+    import jax
     self.cpu_mesh = _colocated_cpu_mesh(mesh)
-    self.tpu_sharding = get_input_data_sharding(config, mesh)
-    self.dummy_array = _make_dummy_global_array(self.global_shape, self.tpu_sharding)
-    # We must also update the internal global_shape inside RemoteIterator, if it uses it.
-    # RemoteIterator stores global_shape as self.global_shape! Wait! If global_batch_size changes, global_shape also changes!
-    new_global_shape = (config.global_batch_size_to_load, *self.global_shape[1:])
-    self.global_shape = new_global_shape
-    self.dummy_array = _make_dummy_global_array(new_global_shape, self.tpu_sharding)
+    # Replicate __init__ logic
+    sharding_spec = PartitionSpec(mesh.axis_names)
+    self.tpu_sharding = NamedSharding(mesh, sharding_spec)
+    self.cpu_sharding = NamedSharding(self.cpu_mesh, sharding_spec)
+    
+    new_global_shape = (config.global_batch_size_to_load, *self.local_iterator.global_shape[1:])
+    
+    # We must properly preserve the dummy_array shape if sharding_spec was originally None
+    # Wait, if dummy_array was originally 1D, we should keep it 1D.
+    # How do we know if it was 1D? We can just look at len(self.dummy_array.shape).
+    if len(self.dummy_array.shape) == 1:
+        dummy_shape = (len(self.cpu_devices),)
+    else:
+        dummy_shape = new_global_shape
+        
+    self.dummy_array = jnp.zeros(dummy_shape, dtype=jnp.int32)
+    self.dummy_array = jax.device_put(self.dummy_array, self.cpu_sharding)
     self.local_iterator.global_shape = new_global_shape
 
   def __next__(self):

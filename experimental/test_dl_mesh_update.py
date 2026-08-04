@@ -1,7 +1,6 @@
 import sys
 import os
 
-import pathwaysutils
 import jax
 import jax.experimental.colocated_python
 
@@ -40,7 +39,6 @@ def get_ds_fn(dataloading_host_index, dataloading_host_count):
     import numpy as np
     def gen():
         i = 0
-        from maxtext import max_logging
         import sys
         # Need to dynamically fetch the config from the main module because we are mocking
         # multiple hosts in a single process.
@@ -64,8 +62,6 @@ class MockRecorder:
 
 config = MockConfig()
 def main(argv):
-    pathwaysutils.initialize()
-
     devices = jax.devices()
     print(f"Total devices: {len(devices)}")
     if len(devices) < 4:
