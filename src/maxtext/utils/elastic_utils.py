@@ -314,7 +314,7 @@ def is_scale_up_event(config) -> bool:
   if elastic_enabled(config):
     ensure_elastic_manager_initialized(config)
     assert elastic_manager is not None
-    return bool(elastic_manager.available_inactive_slices)
+    return bool(elastic_manager.all_slice_indices - elastic_manager.active_slice_indices)
 
   return False
 
