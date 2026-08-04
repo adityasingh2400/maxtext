@@ -1029,7 +1029,7 @@ def recover(
       if checkpoint_manager is not None:
         data_iterator.restore_state(early_restored_step)
 
-def _prefetch():
+      def _prefetch():
         _logger.info('ELASTIC_TIME: Starting prefetch thread...')
         return data_loader.load_next_batch(rampup_manager=rampup_manager)
       import concurrent.futures
