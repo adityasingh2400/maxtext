@@ -226,9 +226,9 @@ class YarnRotaryEmbeddingTest(unittest.TestCase):
     # Default YaRN RoPE returns concatenated layout [real0, real1, imag0, imag1];
     # pairwise=True returns interleaved layout [real0, imag0, real1, imag1].
     # Convert default concatenated layout to interleaved layout for comparison.
-    expected_interleaved = jnp.stack(
-        [default_outputs[..., :2], default_outputs[..., 2:]], axis=-1
-    ).reshape(default_outputs.shape)
+    expected_interleaved = jnp.stack([default_outputs[..., :2], default_outputs[..., 2:]], axis=-1).reshape(
+        default_outputs.shape
+    )
     np.testing.assert_allclose(outputs, expected_interleaved, atol=1e-5)
 
     # Output with pairwise=True should match default interleaved YaRN RoPE
@@ -312,9 +312,9 @@ class YarnRotaryEmbeddingTest(unittest.TestCase):
     )
     default_outputs = default_layer(inputs, position=position)
     # Convert default concatenated layout to interleaved layout for comparison
-    expected_interleaved = jnp.stack(
-        [default_outputs[..., :2], default_outputs[..., 2:]], axis=-1
-    ).reshape(default_outputs.shape)
+    expected_interleaved = jnp.stack([default_outputs[..., :2], default_outputs[..., 2:]], axis=-1).reshape(
+        default_outputs.shape
+    )
     np.testing.assert_allclose(outputs, expected_interleaved, atol=1e-5)
 
     # Output should match default interleaved YaRN RoPE
