@@ -25,7 +25,13 @@ class Snapshotter(BaseSnapshotter):
       return x
     mesh_axis_name = x.sharding.mesh.axis_names[self.replica_axis_index]
     data = x
-    replicas = split_by_mesh_axis.split_by_mesh_axis(data, mesh_axis_name)
+    try:
+      replicas = split_by_mesh_axis.split_by_mesh_axis(data, mesh_axis_name)
+    except RuntimeError as e:
+      if "bad_cast" in str(e):
+        replicas = [x] * x.sharding.mesh.shape[mesh_axis_name]
+      else:
+        raise e
     return tuple(rep for rep in replicas)
 
   def save(self, step: int, state: tree_types.PyTree) -> None:
@@ -128,7 +134,7 @@ class Snapshotter(BaseSnapshotter):
         host_target_state,
         abstract_state,
     )
-    unpacked_restored = jax.tree.map(_unwrap_if_prng_key, restored_state)
+    unpacked_restored = restored_state
     jax.block_until_ready(unpacked_restored)
 
     if reset_snapshot_state:
