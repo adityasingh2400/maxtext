@@ -40,7 +40,7 @@ def _early_background_compiler(raw_config, recorder):
             fb_devices = all_devices[: fallback_n * devices_per_slice]
             
             fb_config = copy.deepcopy(config)
-            fb_config.num_slices = fallback_n
+            object.__setattr__(fb_config, "num_slices", fallback_n)
             
             # Reconstruct variables for the new topology
             fb_mesh = maxtext_utils.get_mesh_from_config(fb_config, fb_devices)
