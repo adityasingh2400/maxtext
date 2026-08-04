@@ -236,7 +236,7 @@ class RemoteIterator:
 
   def save_state(self, step_array):
     """Saves the iterator state to a file."""
-    step = step_array.addressable_data(0).item()
+    step = step_array if isinstance(step_array, int) else step_array.addressable_data(0).item()
     directory = epath.Path(self.checkpoint_path) / str(step) / "iter"
     if self.elastic:
       # ElasticIterator state is a single global scalar shared by all shards,
@@ -255,7 +255,7 @@ class RemoteIterator:
     return step_array
 
   def restore_state(self, step_array):
-    step = step_array.addressable_data(0).item()
+    step = step_array if isinstance(step_array, int) else step_array.addressable_data(0).item()
     directory = epath.Path(self.checkpoint_path) / str(step) / "iter"
     if self.elastic:
       filename = directory / "process_0.json"
@@ -311,7 +311,4 @@ class RemoteIteratorWrapper:
     self.local_iterator.save_state(step_array)  # pyrefly: ignore[missing-attribute]
 
   def restore_state(self, step):
-    replicated_cpu_sharding = NamedSharding(self.cpu_mesh, PartitionSpec())
-    step_array = jnp.array(step, dtype=jnp.int32)
-    step_array = jax.device_put(step_array, replicated_cpu_sharding)
-    self.local_iterator.restore_state(step_array)  # pyrefly: ignore[missing-attribute]
+    self.local_iterator.restore_state(int(step))  # pyrefly: ignore[missing-attribute]
