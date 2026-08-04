@@ -25,7 +25,7 @@ omegaconf
 optax
 git+https://github.com/google/orbax.git#subdirectory=checkpoint
 parameterized
-pathwaysutils @ git+https://github.com/AI-Hypercomputer/pathways-utils.git@252013afddb4629b850b1c0410584aab3b56dcd9
+pathwaysutils @ git+https://github.com/AI-Hypercomputer/pathways-utils.git@main
 pillow
 pre-commit
 protobuf

@@ -21,7 +21,7 @@ optax>=0.2.6
 git+https://github.com/google/orbax.git#subdirectory=checkpoint
 pandas>=2.3.3
 parameterized==0.9.0
-pathwaysutils @ git+https://github.com/AI-Hypercomputer/pathways-utils.git@252013afddb4629b850b1c0410584aab3b56dcd9
+pathwaysutils @ git+https://github.com/AI-Hypercomputer/pathways-utils.git@main
 pillow>=11.3.0
 protobuf>=5.29.5
 psutil>=7.0.0
