@@ -11,6 +11,7 @@ import maxtext.common.goodput as goodput
 from maxtext.input_pipeline.multihost_dataloading import RemoteIteratorWrapper
 from maxtext.common.data_loader import DataLoader
 from maxtext.configs import pyconfig
+import pathwaysutils
 
 class MockConfig:
     def __init__(self):
@@ -107,5 +108,6 @@ def main(argv):
     print(f"Batch from 2 slices (final): {batch['inputs'].shape}")
 
 if __name__ == "__main__":
+    pathwaysutils.initialize()
     from absl import app
     app.run(main)
