@@ -1329,7 +1329,7 @@ def train_loop(config, recorder, state=None):
       init_done = init_complete_event.wait(timeout=1)
 
       if elastic_manager and elastic_utils.elastic_enabled(config):
-        new_slice = bool(elastic_manager.available_inactive_slices)
+        new_slice = bool(elastic_manager.all_slice_indices - elastic_manager.active_slice_indices)
 
         if new_slice and not init_done:
           max_logging.log(
@@ -1521,7 +1521,7 @@ def train_loop(config, recorder, state=None):
           # Scale-up check at the end of the step (only if elastic)
           if (
               config.elastic_enabled
-              and elastic_manager.available_inactive_slices
+              and elastic_manager.all_slice_indices - elastic_manager.active_slice_indices
           ):
             scale_up(
                 jax_device_state,
