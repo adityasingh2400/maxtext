@@ -3936,11 +3936,13 @@ class RLConfig(
     MoEGeneral,
     MoEKernels,
     DeepSeekMoE,
+    Qwen3Next,
     # General MaxText Configs
     RunInfo,
     Checkpointing,
     OrbaxStorage,
     DataTypes,
+    DatasetGeneral,
     Tokenizer,
     AdamW,
     Optimizer,
@@ -3956,6 +3958,13 @@ class RLConfig(
     RLReward,
     RLSpecialTokens,
     VLLM,
+    # Multimodal
+    MultimodalGeneral,
+    VisionTower,
+    VisionProjector,
+    AudioEncoder,
+    # Derived
+    DerivedValues,
 ):
   """
   Configuration for Reinforcement Learning in MaxText.
