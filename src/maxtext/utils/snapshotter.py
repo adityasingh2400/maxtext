@@ -12,7 +12,7 @@ from etils import epath
 from orbax.checkpoint.experimental.v1 import training
 from orbax.checkpoint.experimental.v1._src.tree import types as tree_types
 from orbax.checkpoint.experimental.v1._src.training.pathways.snapshotter import Snapshotter as BaseSnapshotter
-from orbax.checkpoint.experimental.v1._src.training.pathways.snapshotter import is_shardable_array, _unwrap_if_prng_key, _wrap_if_prng_key, _is_prng_key
+from orbax.checkpoint.experimental.v1._src.training.pathways.snapshotter import is_shardable_array
 
 from pathwaysutils.experimental import concatenate_by_mesh_axis
 from pathwaysutils.experimental import split_by_mesh_axis
@@ -24,9 +24,9 @@ class Snapshotter(BaseSnapshotter):
     if not is_shardable_array(x):
       return x
     mesh_axis_name = x.sharding.mesh.axis_names[self.replica_axis_index]
-    data = _unwrap_if_prng_key(x)
+    data = x
     replicas = split_by_mesh_axis.split_by_mesh_axis(data, mesh_axis_name)
-    return tuple(_wrap_if_prng_key(rep, x) for rep in replicas)
+    return tuple(rep for rep in replicas)
 
   def save(self, step: int, state: tree_types.PyTree) -> None:
     if self._queue.full():
@@ -64,7 +64,7 @@ class Snapshotter(BaseSnapshotter):
 
     def is_replica_active(array):
       try:
-        data = _unwrap_if_prng_key(array)
+        data = array
         data[...].block_until_ready()
         return True
       except (jax.errors.JaxRuntimeError, RuntimeError):
@@ -79,7 +79,7 @@ class Snapshotter(BaseSnapshotter):
       mesh_axis_name = sample_rep.sharding.mesh.axis_names[self.replica_axis_index]
 
       active_replicas = [
-          _unwrap_if_prng_key(replica) for replica in all_replicas if is_replica_active(replica)
+          replica for replica in all_replicas if is_replica_active(replica)
       ]
 
       if not active_replicas:
@@ -91,7 +91,7 @@ class Snapshotter(BaseSnapshotter):
           active_replicas,
           mesh_axis_name,
       )
-      return _wrap_if_prng_key(reconstructed_state, sample_rep)
+      return reconstructed_state
 
     pinned_state = jax.tree.map(
         lambda x: get_active_pytree(x) if _is_snapshot_tuple(x) else x,
@@ -101,11 +101,11 @@ class Snapshotter(BaseSnapshotter):
 
     def _device_put_pinned(x, abs_x):
       if is_shardable_array(x):
-        data = _unwrap_if_prng_key(x)
+        data = x
         put_x = jax.device_put(
             data, abs_x.sharding.with_memory_kind("pinned_host")
         )
-        return _wrap_if_prng_key(put_x, x)
+        return put_x
       return x
 
     # Re-shard on host to the target device mesh
@@ -117,9 +117,9 @@ class Snapshotter(BaseSnapshotter):
 
     def _device_put_to_device(x, abs_x):
       if is_shardable_array(x):
-        data = _unwrap_if_prng_key(x)
+        data = x
         put_x = jax.device_put(data, abs_x.sharding.with_memory_kind(None))
-        return _wrap_if_prng_key(put_x, x)
+        return put_x
       return x
 
     # Move from host back to device (TPU) memory.
