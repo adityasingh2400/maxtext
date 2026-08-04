@@ -956,9 +956,6 @@ def recover(
       )
       _logger.info('ELASTIC_TIME [2]: Waiting for slices finished: %f', time.time())
       elastic_manager.active_slice_indices = all_active_slices
-      elastic_manager.inactive_slice_indices = (
-          elastic_manager.all_slice_indices - elastic_manager.active_slice_indices
-      )
       jax.config.update("jax_default_device", elastic_manager.default_device)
       _logger.info(
           "Active slices after recovery: %s",

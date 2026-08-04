@@ -182,9 +182,6 @@ def ensure_elastic_manager_initialized(config):
     elastic_manager = manager.Manager()
     if all_active_slices:
       elastic_manager.active_slice_indices = all_active_slices
-      elastic_manager.inactive_slice_indices = (
-          elastic_manager.all_slice_indices - elastic_manager.active_slice_indices
-      )
     if elastic_manager.active_slice_indices:
       jax.config.update("jax_default_device", elastic_manager.default_device)
 
