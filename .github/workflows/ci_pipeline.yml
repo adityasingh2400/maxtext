@@ -108,14 +108,22 @@ jobs:
             exit 0
           fi
 
-          # 2. Check if dependencies or Github workflows were changed
+          # 2. Check if only notebook files (.ipynb) or docs (.md) were changed
+          if ! echo "$CHANGED_FILES" | grep -v -E '\.(ipynb|md)$' > /dev/null; then
+            echo "Only notebook/doc files changed, running notebooks only."
+            set_all_flags "false"
+            echo "run_notebooks=true" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          # 3. Check if dependencies or Github workflows were changed
           if echo "$CHANGED_FILES" | grep -E '(^|/)(src/dependencies/|\.github/workflows/)' > /dev/null; then
             echo "Core files (dependencies, workflows) changed, enabling all tests and notebooks."
             set_all_flags "true"
             exit 0
           fi
 
-          # 3. Check if ONLY post-training files were changed
+          # 4. Check if ONLY post-training files were changed
           if echo "$CHANGED_FILES" | grep -E '(src/maxtext/trainers/post_train/|tests/post_training/)' > /dev/null && \
              ! echo "$CHANGED_FILES" | grep -v -E '(src/maxtext/trainers/post_train/|tests/post_training/|\.md$)' > /dev/null; then
             echo "Only post-training files changed, enabling post-training tests only."
@@ -129,7 +137,7 @@ jobs:
             exit 0
           fi
 
-          # 4. Check if ONLY inference files were changed
+          # 5. Check if ONLY inference files were changed
           if echo "$CHANGED_FILES" | grep -E '(src/maxtext/inference/|tests/inference/)' > /dev/null && \
              ! echo "$CHANGED_FILES" | grep -v -E '(src/maxtext/inference/|tests/inference/|\.md$)' > /dev/null; then
             echo "Only inference files changed, enabling inference tests only."
@@ -143,7 +151,7 @@ jobs:
             exit 0
           fi
 
-          # 5. Default fallback: run all domain suites
+          # 6. Default fallback: run all domain suites
           echo "General source changes detected, enabling all domain suites."
           set_all_flags "true"
 
