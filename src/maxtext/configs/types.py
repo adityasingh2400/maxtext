@@ -674,7 +674,7 @@ class MlaAttention(BaseModel):
   qk_nope_head_dim: NonNegativeInt = Field(128, description="Dimension for non-RoPE part of QK heads in MLA.")
   qk_rope_head_dim: NonNegativeInt = Field(64, description="Dimension for RoPE part of QK heads in MLA.")
   v_head_dim: NonNegativeInt = Field(128, description="Dimension of V heads in MLA.")
-  use_sliced_mla_projections: bool = Field(
+  use_sliced_mla_proj: bool = Field(
       False,
       description=(
           "Whether to slice projection kernel weights before contraction in MLA"
@@ -3624,6 +3624,8 @@ class MaxTextConfig(
       raise ValueError("`share_kv_projections` is not compatible with `fused_qkv`.")
     if self.share_kv_projections and self.attention_type == "mla":
       raise ValueError("`share_kv_projections` is not compatible with `attention_type='mla'`.")
+    if self.use_sliced_mla_proj and (self.quantization or self.use_qwix_quantization):
+      raise ValueError("`use_sliced_mla_proj` is not supported with quantization.")
 
     if self.use_gmm_v2 and (self.quantization or self.use_qwix_quantization):
       raise ValueError("Quantization with GMM v2 is not supported yet.")
