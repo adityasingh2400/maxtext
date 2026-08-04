@@ -40,14 +40,9 @@ def get_ds_fn(dataloading_host_index, dataloading_host_count):
     import numpy as np
     def gen():
         i = 0
-        import sys
-        # Need to dynamically fetch the config from the main module because we are mocking
-        # multiple hosts in a single process.
-        main_module = sys.modules['__main__']
         while True:
-            # We fetch exactly what the global batch is currently set to in the mock test
-            batch_size = main_module.config.global_batch_size_to_load
-            yield {"inputs": np.ones((batch_size, 4), dtype=np.float32) * i}
+            # Yield constant shape array. RemoteIterator will piece it according to mesh.
+            yield {"inputs": np.ones((1, 4), dtype=np.float32) * i}
             i += 1
     return gen()
 
