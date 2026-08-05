@@ -236,7 +236,7 @@ class RemoteIterator:
 
   def save_state(self, step_array):
     """Saves the iterator state to a file."""
-    step = step_array.addressable_data(0).item()
+    step = step_array if isinstance(step_array, int) else step_array.addressable_data(0).item()
     directory = epath.Path(self.checkpoint_path) / str(step) / "iter"
     if self.elastic:
       # ElasticIterator state is a single global scalar shared by all shards,
@@ -247,15 +247,14 @@ class RemoteIterator:
         directory.mkdir(parents=True, exist_ok=True)
         filename = directory / "process_0.json"
         filename.write_text(json.dumps(self.iterator.get_state(), indent=4))  # pyrefly: ignore[missing-attribute]
-      return step_array
+      return None
     directory.mkdir(parents=True, exist_ok=True)
     filename = directory / f"process_{jax.process_index()}-of-{jax.process_count()}.json"
     state = json.dumps(self.iterator.get_state(), indent=4)  # pyrefly: ignore[missing-attribute]
     filename.write_text(state)
-    return step_array
 
   def restore_state(self, step_array):
-    step = step_array.addressable_data(0).item()
+    step = step_array if isinstance(step_array, int) else step_array.addressable_data(0).item()
     directory = epath.Path(self.checkpoint_path) / str(step) / "iter"
     if self.elastic:
       filename = directory / "process_0.json"
@@ -263,33 +262,33 @@ class RemoteIterator:
       filename = directory / f"process_{jax.process_index()}-of-{jax.process_count()}.json"
     state = json.loads(filename.read_text())
     self.iterator.set_state(state)  # pyrefly: ignore[missing-attribute]
-    return step_array
 
 
 class RemoteIteratorWrapper:
   """Wrapper for RemoteIterator that handles device placement."""
 
-  def __init__(self, get_ds_fn, preprocessing_fn, global_mesh, global_shape, sharding_spec=None, checkpoint_path="", elastic=False):
+  def __init__(self, get_ds_fn, preprocessing_fn, global_mesh, global_shape, sharding_spec, checkpoint_path="", elastic=False):
+    self.get_ds_fn = get_ds_fn
+    self.preprocessing_fn = preprocessing_fn
+    self.global_shape = global_shape
+    self.checkpoint_path = checkpoint_path
+    self.elastic_flag = elastic
+    self.remote_iterator_cls = colocated_python.colocated_python_class(RemoteIterator)
     self.cpu_devices = _colocated_cpu_devices(tuple(global_mesh.devices.flat))
     self.cpu_mesh = _colocated_cpu_mesh(global_mesh)
-    if sharding_spec is None:
-      sharding_spec = PartitionSpec(global_mesh.axis_names)
-      dummy_shape = (len(self.cpu_devices),)
-    else:
-      dummy_shape = global_shape
+    dummy_shape = global_shape
     self.tpu_sharding = jax.sharding.NamedSharding(global_mesh, sharding_spec)
     self.cpu_sharding = jax.sharding.NamedSharding(self.cpu_mesh, sharding_spec)
     self.dummy_array = jnp.zeros(dummy_shape, dtype=jnp.int32)
     self.dummy_array = jax.device_put(self.dummy_array, self.cpu_sharding)
     # This is a proxy to a RemoteIterator running in a colocated process,
     # named "local_iterator" to match MultiHostDataLoadIterator's interface.
-    remote_iterator_cls = colocated_python.colocated_python_class(RemoteIterator)
-    self.local_iterator = remote_iterator_cls(
-        get_ds_fn,  # pyrefly: ignore[bad-argument-count]
-        preprocessing_fn,
-        global_shape,
-        checkpoint_path,
-        elastic=elastic,  # pyrefly: ignore[unexpected-keyword]
+    self.local_iterator = self.remote_iterator_cls(
+        self.get_ds_fn,
+        self.preprocessing_fn,
+        self.global_shape,
+        self.checkpoint_path,
+        elastic=self.elastic_flag,
     )
     max_logging.log("RemoteIteratorWrapper initiated")
 
@@ -308,10 +307,23 @@ class RemoteIteratorWrapper:
     replicated_cpu_sharding = NamedSharding(self.cpu_mesh, PartitionSpec())
     step_array = jnp.array(step, dtype=jnp.int32)
     step_array = jax.device_put(step_array, replicated_cpu_sharding)
-    self.local_iterator.save_state(step_array)  # pyrefly: ignore[missing-attribute]
+    # Downcast the step to an int before passing across the colocated Python boundary.
+    # Passing global replicated arrays across RPC triggers SIGABRTs / dtype mismatches
+    # under the sidecar framework.
+    step_int = int(step) if isinstance(step, int) else step_array.addressable_data(0).item()
+    self.local_iterator.save_state(step_int)  # pyrefly: ignore[missing-attribute]
 
   def restore_state(self, step):
+    # Re-create the iterator upon restore_state to bind to live endpoints for Elasticity
+    self.local_iterator = self.remote_iterator_cls(
+        self.get_ds_fn,
+        self.preprocessing_fn,
+        self.global_shape,
+        self.checkpoint_path,
+        elastic=self.elastic_flag,
+    )
     replicated_cpu_sharding = NamedSharding(self.cpu_mesh, PartitionSpec())
     step_array = jnp.array(step, dtype=jnp.int32)
     step_array = jax.device_put(step_array, replicated_cpu_sharding)
-    self.local_iterator.restore_state(step_array)  # pyrefly: ignore[missing-attribute]
+    step_int = int(step) if isinstance(step, int) else step_array.addressable_data(0).item()
+    self.local_iterator.restore_state(step_int)  # pyrefly: ignore[missing-attribute]

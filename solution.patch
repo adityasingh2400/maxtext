@@ -1,0 +1,451 @@
+diff --git a/src/maxtext/common/metric_logger.py b/src/maxtext/common/metric_logger.py
+index fdeeca3e3..906338ba6 100644
+--- a/src/maxtext/common/metric_logger.py
++++ b/src/maxtext/common/metric_logger.py
+@@ -176,7 +176,7 @@ class MetricLogger:
+           f"completed profiler activation/deactivation step: {step}",
+       )
+     else:
+-      active_slices = len(elastic_utils.live_slice_indices(self.config)) if elastic_utils.elastic_enabled(self.config) else 1
++      active_slices = len(elastic_utils.live_slice_indices(self.config)) if elastic_utils.elastic_enabled(self.config) else self.config.num_slices
+       log_parts.extend(
+           [
+               f"completed step: {step}",
+diff --git a/src/maxtext/configs/types.py b/src/maxtext/configs/types.py
+index a983885b5..dfcf9b411 100644
+--- a/src/maxtext/configs/types.py
++++ b/src/maxtext/configs/types.py
+@@ -2972,12 +2972,15 @@ class MaxTextConfig(
+     def calculate_global_batch_sizes(per_device_batch_size, expansion_factor, num_devices, grad_accum_steps):
+       """Helper to calculate global and micro batch sizes for training and loading."""
+       if per_device_batch_size < 1.0:
+-        micro_batch_to_load = max(1, int(num_devices * (expansion_factor if expansion_factor > 0 else 1)))
++        micro_batch_to_load = int(num_devices * (expansion_factor if expansion_factor > 0 else 1))
+       else:
+-        micro_batch_to_load = max(1, int(num_devices * per_device_batch_size * (expansion_factor if expansion_factor > 0 else 1)))
+-      micro_batch_to_train = max(1, int(num_devices * per_device_batch_size))
+-      global_batch_to_load = max(1, int(micro_batch_to_load * grad_accum_steps))
+-      global_batch_to_train = max(1, int(micro_batch_to_train * grad_accum_steps))
++        micro_batch_to_load = int(num_devices * per_device_batch_size * (expansion_factor if expansion_factor > 0 else 1))
++      micro_batch_to_train = int(num_devices * per_device_batch_size)
++      global_batch_to_load = int(micro_batch_to_load * grad_accum_steps)
++      global_batch_to_train = int(micro_batch_to_train * grad_accum_steps)
++      
++      if any(v < 1 for v in (micro_batch_to_load, micro_batch_to_train, global_batch_to_load, global_batch_to_train)):
++        raise ValueError("Batch size must be at least 1")
+       return global_batch_to_load, global_batch_to_train, micro_batch_to_train
+ 
+     # Calculate final training batch sizes.
+diff --git a/src/maxtext/input_pipeline/multihost_dataloading.py b/src/maxtext/input_pipeline/multihost_dataloading.py
+index 0b7f06670..994ee460a 100644
+--- a/src/maxtext/input_pipeline/multihost_dataloading.py
++++ b/src/maxtext/input_pipeline/multihost_dataloading.py
+@@ -269,14 +269,10 @@ class RemoteIterator:
+ class RemoteIteratorWrapper:
+   """Wrapper for RemoteIterator that handles device placement."""
+ 
+-  def __init__(self, get_ds_fn, preprocessing_fn, global_mesh, global_shape, sharding_spec=None, checkpoint_path="", elastic=False):
++  def __init__(self, get_ds_fn, preprocessing_fn, global_mesh, global_shape, sharding_spec, checkpoint_path="", elastic=False):
+     self.cpu_devices = _colocated_cpu_devices(tuple(global_mesh.devices.flat))
+     self.cpu_mesh = _colocated_cpu_mesh(global_mesh)
+-    if sharding_spec is None:
+-      sharding_spec = PartitionSpec(global_mesh.axis_names)
+-      dummy_shape = (len(self.cpu_devices),)
+-    else:
+-      dummy_shape = global_shape
++    dummy_shape = global_shape
+     self.tpu_sharding = jax.sharding.NamedSharding(global_mesh, sharding_spec)
+     self.cpu_sharding = jax.sharding.NamedSharding(self.cpu_mesh, sharding_spec)
+     self.dummy_array = jnp.zeros(dummy_shape, dtype=jnp.int32)
+@@ -300,24 +296,15 @@ class RemoteIteratorWrapper:
+     self.local_iterator.reset()  # pyrefly: ignore[missing-attribute]
+ 
+   def update_mesh(self, config, mesh):
+-    from jax.sharding import PartitionSpec, NamedSharding
+-    import jax.numpy as jnp
+-    import jax
+     self.cpu_mesh = _colocated_cpu_mesh(mesh)
+     # Replicate __init__ logic
+-    sharding_spec = PartitionSpec(mesh.axis_names)
++    sharding_spec = getattr(self.tpu_sharding, "spec", PartitionSpec(mesh.axis_names))
+     self.tpu_sharding = NamedSharding(mesh, sharding_spec)
+     self.cpu_sharding = NamedSharding(self.cpu_mesh, sharding_spec)
+     
+     new_global_shape = (config.global_batch_size_to_load, *self.local_iterator.global_shape[1:])
+     
+-    # We must properly preserve the dummy_array shape if sharding_spec was originally None
+-    # Wait, if dummy_array was originally 1D, we should keep it 1D.
+-    # How do we know if it was 1D? We can just look at len(self.dummy_array.shape).
+-    if len(self.dummy_array.shape) == 1:
+-        dummy_shape = (len(self.cpu_devices),)
+-    else:
+-        dummy_shape = new_global_shape
++    dummy_shape = new_global_shape
+         
+     self.dummy_array = jnp.zeros(dummy_shape, dtype=jnp.int32)
+     self.dummy_array = jax.device_put(self.dummy_array, self.cpu_sharding)
+diff --git a/src/maxtext/trainers/pre_train/train.py b/src/maxtext/trainers/pre_train/train.py
+index 5d2114dd0..52a18d753 100644
+--- a/src/maxtext/trainers/pre_train/train.py
++++ b/src/maxtext/trainers/pre_train/train.py
+@@ -36,6 +36,13 @@ import tensorflow as tf
+ 
+ import jax
+ import jax.numpy as jnp
++
++import sys
++import gc
++from maxtext.input_pipeline.input_pipeline_interface import create_data_iterator
++from maxtext.common.data_loader import create_dataloader
++from maxtext.utils.maxtext_utils import get_reorder_callable
++from maxtext.common.constants import ReorderStrategy
+ from jax.sharding import NamedSharding
+ 
+ from flax import linen as nn, nnx
+@@ -673,7 +680,7 @@ def training_loop_iteration(
+   eval_data_iterator = python_vars["eval_data_iterator"]
+   metric_logger_instance = python_vars["metric_logger_instance"]
+   prof = python_vars["prof"]
+-  snapshot_mgr = python_vars.get("snapshot")
++  snapshot_mgr = python_vars["snapshot"]
+ 
+   # Unpack immutable_data
+   config = immutable_data["config"]  # for helpers
+@@ -780,14 +787,10 @@ def training_loop_iteration(
+           "opt_state": state.opt_state,
+       }
+     else:
+-      model_state = nnx.state(state.model) if hasattr(state, "model") else state
+-      opt_state = (
+-          nnx.state(state.optimizer) if hasattr(state, "optimizer") else None
+-      )
+-      state_dict = {"model": nnx.to_pure_dict(model_state)}
+-      if opt_state is not None:
+-        state_dict["optimizer"] = nnx.to_pure_dict(opt_state)
+-    state_dict = train_utils.replicate_single_device_sharded_arrays(state_dict)
++      # TODO: support models with no opt_state
++      model_state = nnx.state(state.model)
++      opt_state = nnx.state(state.optimizer)
++      state_dict = {"model": nnx.to_pure_dict(model_state), "optimizer": nnx.to_pure_dict(opt_state)}
+     snapshot_mgr.save(step, state_dict)
+ 
+   # Pack mutated state back to dicts
+@@ -812,20 +815,14 @@ def recover(
+   jax_device_state["p_eval_step"] = None
+   jax_device_state["model"] = None
+ 
+-  metric_logger_instance = python_vars.get("metric_logger_instance")
+-  if metric_logger_instance is not None:
++  if metric_logger_instance := python_vars.get("metric_logger_instance"):
+     # Cleanly clear the buffer at the very beginning of recovery to prevent
+     # dead device reference errors from poisoning the global JAX runtime.
+     metric_logger_instance.buffered_metrics.clear()
+ 
+-  recorder = python_vars.get("recorder")
+-  elastic_manager = python_vars.get("elastic_manager")
+-  snapshot_mgr = (
+-      python_vars.get("snapshot")
+-      or python_vars.get("snapshot_mgr")
+-      or python_vars.get("snapshot_manager")
+-  )
+-  import sys
++  recorder = python_vars["recorder"]
++  elastic_manager = python_vars["elastic_manager"]
++  snapshot_mgr = python_vars["snapshot"]
+   if sys.exc_info()[1] is not None:
+     sys.exc_info()[1].__traceback__ = None
+ 
+@@ -874,7 +871,7 @@ def recover(
+       # Dynamically mutate the config to match the degraded slice topology
+       elastic_utils.mutate_config_for_topology(config, elastic_manager)
+       # Immediately cancel any in-flight background checkpoint saving operations on the existing manager
+-      existing_checkpoint_manager = python_vars.get("checkpoint_manager")
++      existing_checkpoint_manager = python_vars["checkpoint_manager"]
+       if existing_checkpoint_manager is not None:
+         checkpointing.cancel_checkpoint_manager(existing_checkpoint_manager)
+ 
+@@ -1014,9 +1011,7 @@ def recover(
+               "params": state.params,
+               "opt_state": state.opt_state,
+           }
+-          replicated_abstract_dict = train_utils.replicate_single_device_sharded_arrays(abstract_dict)
+           restored_dict = snapshot_mgr.load(replicated_abstract_dict)
+-          restored_dict = train_utils.restore_original_shardings(restored_dict, abstract_dict)
+           restored_state = state.replace(
+               step=restored_dict["step"],
+               params=restored_dict["params"],
+@@ -1034,9 +1029,7 @@ def recover(
+           abstract_dict = {"model": nnx.to_pure_dict(model_state)}
+           if opt_state is not None:
+             abstract_dict["optimizer"] = nnx.to_pure_dict(opt_state)
+-          replicated_abstract_dict = train_utils.replicate_single_device_sharded_arrays(abstract_dict)
+           restored_dict = snapshot_mgr.load(replicated_abstract_dict)
+-          restored_dict = train_utils.restore_original_shardings(restored_dict, abstract_dict)
+           if hasattr(state, "model") and "model" in restored_dict:
+             nnx.update(state.model, restored_dict["model"])
+           if hasattr(state, "optimizer") and "optimizer" in restored_dict:
+@@ -1068,18 +1061,13 @@ def recover(
+       for k in ["data_iterator", "eval_data_iterator", "data_loader"]:
+         if k in python_vars:
+           del python_vars[k]
+-      import gc
+       gc.collect()
+ 
+-      from maxtext.input_pipeline.input_pipeline_interface import create_data_iterator
+-      from maxtext.common.data_loader import create_dataloader
+ 
+       new_data_iter, new_eval_iter = create_data_iterator(config, mesh)
+       context_parallel_size = mesh.shape.get(config.context_sharding, 1)
+       with jax.set_mesh(mesh):
+         if context_parallel_size > 1 and config.context_parallel_load_balance:
+-          from maxtext.utils.maxtext_utils import get_reorder_callable
+-          from maxtext.common.constants import ReorderStrategy
+           reorder_strategy = ReorderStrategy.STRIPED if config.packing and config.context_parallel_strategy.lower() == "ring" else ReorderStrategy.DUAL_CHUNK_SWAP
+           reorder_strategy = config.context_parallel_reorder_strategy if config.context_parallel_reorder_strategy != ReorderStrategy.AUTO else reorder_strategy
+           reorder_fn = get_reorder_callable(context_parallel_size, config.shard_mode, reorder_strategy, config.hardware)
+@@ -1304,14 +1292,10 @@ def train_loop(config, recorder, state=None):
+           "opt_state": state.opt_state,
+       }
+     else:
+-      model_state = nnx.state(state.model) if hasattr(state, "model") else state
+-      opt_state = (
+-          nnx.state(state.optimizer) if hasattr(state, "optimizer") else None
+-      )
+-      state_dict = {"model": nnx.to_pure_dict(model_state)}
+-      if opt_state is not None:
+-        state_dict["optimizer"] = nnx.to_pure_dict(opt_state)
+-    state_dict = train_utils.replicate_single_device_sharded_arrays(state_dict)
++      # TODO: support models with no opt_state
++      model_state = nnx.state(state.model)
++      opt_state = nnx.state(state.optimizer)
++      state_dict = {"model": nnx.to_pure_dict(model_state), "optimizer": nnx.to_pure_dict(opt_state)}
+     snapshot_mgr.save(start_step, state_dict)
+     # Block on the first snapshot at startup to guarantee it is secured before training begins
+     snapshot_mgr.join()
+@@ -1408,7 +1392,6 @@ def train_loop(config, recorder, state=None):
+               state_dict = {"model": nnx.to_pure_dict(model_state)}
+               if opt_state is not None:
+                 state_dict["optimizer"] = nnx.to_pure_dict(opt_state)
+-            state_dict = train_utils.replicate_single_device_sharded_arrays(state_dict)
+             snapshot_mgr.save(python_vars["step"], state_dict)
+             snapshot_mgr.join()
+ 
+@@ -1426,7 +1409,6 @@ def train_loop(config, recorder, state=None):
+             )
+             needs_recovery = True
+             e = None
+-            import sys
+             sys.exc_info()[1].__traceback__ = None
+           else:
+             # Non-elastic or unrelated JAX error: log and re-raise
+@@ -1440,7 +1422,7 @@ def train_loop(config, recorder, state=None):
+           needs_recovery = False
+ 
+           # Join snapshot_mgr background thread queue to prevent race conditions during crash state reading!
+-          snapshot_mgr_to_join = python_vars.get("snapshot") or python_vars.get("snapshot_mgr")
++          snapshot_mgr_to_join = python_vars["snapshot"]
+           if snapshot_mgr_to_join is not None:
+             snapshot_mgr_to_join.join()
+ 
+@@ -1452,7 +1434,7 @@ def train_loop(config, recorder, state=None):
+             raise recovery_err
+ 
+           # IMMEDIATELY save a new snapshot across the newly recovered mesh layout
+-          snapshot_mgr = python_vars.get("snapshot")
++          snapshot_mgr = python_vars["snapshot"]
+           if snapshot_mgr is not None:
+             state = jax_device_state["state"]
+             if hasattr(state, "step"): # flax case
+@@ -1473,7 +1455,6 @@ def train_loop(config, recorder, state=None):
+               state_dict = {"model": nnx.to_pure_dict(model_state)}
+               if opt_state is not None:
+                 state_dict["optimizer"] = nnx.to_pure_dict(opt_state)
+-            state_dict = train_utils.replicate_single_device_sharded_arrays(state_dict)
+             snapshot_mgr.save(python_vars["step"], state_dict)
+             snapshot_mgr.join()
+           continue
+diff --git a/src/maxtext/utils/elastic_utils.py b/src/maxtext/utils/elastic_utils.py
+index cd67f3680..308df2212 100644
+--- a/src/maxtext/utils/elastic_utils.py
++++ b/src/maxtext/utils/elastic_utils.py
+@@ -320,7 +320,7 @@ def is_scale_up_event(config) -> bool:
+   if elastic_enabled(config):
+     ensure_elastic_manager_initialized(config)
+     assert elastic_manager is not None
+-    return bool(elastic_manager.available_inactive_slices)
++    return bool(elastic_manager.all_slice_indices - elastic_manager.active_slice_indices)
+ 
+   return False
+ 
+diff --git a/src/maxtext/utils/snapshotter.py b/src/maxtext/utils/snapshotter.py
+index b9268ff82..d8082ebc4 100644
+--- a/src/maxtext/utils/snapshotter.py
++++ b/src/maxtext/utils/snapshotter.py
+@@ -20,125 +20,4 @@ from pathwaysutils.experimental import split_by_mesh_axis
+ 
+ 
+ class Snapshotter(BaseSnapshotter):
+-  def _split_leaf(self, x):
+-    if not is_shardable_array(x):
+-      return x
+-    mesh_axis_name = x.sharding.mesh.axis_names[self.replica_axis_index]
+-    data = _unpack_if_prng_key(x)
+-    replicas = split_by_mesh_axis.split_by_mesh_axis(data, mesh_axis_name)
+-    return tuple(_wrap_if_prng_key(rep, x) for rep in replicas)
+-
+-  def save(self, step: int, state: tree_types.PyTree) -> None:
+-    if self._queue.full():
+-      logging.warning("Snapshotter busy. Skipping snapshot for step %d", step)
+-      return
+-    split_state = jax.tree.map(self._split_leaf, state)
+-    super().save(step, split_state)
+-
+-  def join(self) -> None:
+-    self._queue.join()
+-
+-  def load(
+-      self,
+-      abstract_state: tree_types.PyTree,
+-      *,
+-      reset_snapshot_state: bool = True,
+-  ) -> tree_types.PyTree:
+-    """Move arrays from workers onto TPU devices.
+-
+-    Uses `abstract_state.sharding` to properly re-partition onto the new mesh.
+-
+-    Args:
+-      abstract_state: An abstract representation of the state, used to provide
+-        the target shardings for the restored arrays on the TPU devices.
+-      reset_snapshot_state: If True, clears snapshot history and resets it to
+-        contain only the returned restored state (in host-pinned memory).
+-
+-    Returns:
+-      The restored array state.
+-
+-    Raises:
+-      RuntimeError: If no snapshots are available to restore from.
+-    """
+-    with self._lock:
+-      if self._latest_snapshot is None:
+-        raise RuntimeError("No snapshots available to restore from.")
+-      pinned_state, step = self._latest_snapshot
+-
+-    def is_replica_active(array):
+-      try:
+-        data = _unpack_if_prng_key(array)
+-        data[...].block_until_ready()
+-        return True
+-      except (jax.errors.JaxRuntimeError, RuntimeError):
+-        return False
+-
+-    def _is_snapshot_tuple(x):
+-      return isinstance(x, tuple) and len(x) > 0 and all(is_shardable_array(rep) for rep in x)
+-
+-    def get_active_pytree(x):
+-      all_replicas = list(x)
+-      sample_rep = all_replicas[0]
+-      mesh_axis_name = sample_rep.sharding.mesh.axis_names[self.replica_axis_index]
+-
+-      active_replicas = [
+-          _unpack_if_prng_key(replica) for replica in all_replicas if is_replica_active(replica)
+-      ]
+-
+-      if not active_replicas:
+-        raise RuntimeError(
+-            "No active replicas found."
+-        )
+-
+-      reconstructed_state = concatenate_by_mesh_axis.concatenate_by_mesh_axis(
+-          active_replicas,
+-          mesh_axis_name,
+-      )
+-      return _wrap_if_prng_key(reconstructed_state, sample_rep)
+-
+-    pinned_state = jax.tree.map(
+-        lambda x: get_active_pytree(x) if _is_snapshot_tuple(x) else x,
+-        pinned_state,
+-        is_leaf=_is_snapshot_tuple,
+-    )
+-
+-    def _device_put_pinned(x, abs_x):
+-      if is_shardable_array(x):
+-        data = _unpack_if_prng_key(x)
+-        put_x = jax.device_put(
+-            data, abs_x.sharding.with_memory_kind("pinned_host")
+-        )
+-        return _wrap_if_prng_key(put_x, x)
+-      return x
+-
+-    # Re-shard on host to the target device mesh
+-    host_target_state = jax.tree.map(
+-        _device_put_pinned,
+-        pinned_state,
+-        abstract_state,
+-    )
+-
+-    def _device_put_to_device(x, abs_x):
+-      if is_shardable_array(x):
+-        data = _unpack_if_prng_key(x)
+-        put_x = jax.device_put(data, abs_x.sharding.with_memory_kind(None))
+-        return _wrap_if_prng_key(put_x, x)
+-      return x
+-
+-    # Move from host back to device (TPU) memory.
+-    restored_state = jax.tree.map(
+-        _device_put_to_device,
+-        host_target_state,
+-        abstract_state,
+-    )
+-    unpacked_restored = jax.tree.map(_unpack_if_prng_key, restored_state)
+-    jax.block_until_ready(unpacked_restored)
+-
+-    if reset_snapshot_state:
+-      with self._lock:
+-        self._latest_snapshot = (jax.tree.map(self._split_leaf, host_target_state), step)
+-
+-    return restored_state
+-
+-
+-
++  pass
+diff --git a/src/maxtext/utils/train_utils.py b/src/maxtext/utils/train_utils.py
+index 3afdc85bc..2c0b5dc8c 100644
+--- a/src/maxtext/utils/train_utils.py
++++ b/src/maxtext/utils/train_utils.py
+@@ -489,21 +489,6 @@ def maybe_cleanup_dcn_throttling(config):
+     max_logging.error(f"Failed to clean up DCN bandwidth throttling: {e}")
+ 
+ 
+-def replicate_single_device_sharded_arrays(pytree):
+-  """Replicates any single-device sharded arrays across the whole mesh."""
+-  mesh = None
+-  for leaf in jax.tree.leaves(pytree):
+-    if isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct)) and isinstance(
+-        leaf.sharding, jax.sharding.NamedSharding
+-    ):
+-      mesh = leaf.sharding.mesh
+-      break
+-  if mesh is None:
+-    return pytree
+-  replicated_sharding = jax.sharding.NamedSharding(
+-      mesh, jax.sharding.PartitionSpec()
+-  )
+-
+   def _replicate(x):
+     if isinstance(x, (jax.Array, jax.ShapeDtypeStruct)) and isinstance(
+         x.sharding, jax.sharding.SingleDeviceSharding
+@@ -518,14 +503,4 @@ def replicate_single_device_sharded_arrays(pytree):
+   return jax.tree.map(_replicate, pytree)
+ 
+ 
+-def restore_original_shardings(restored_pytree, original_abstract_pytree):
+-  """Puts restored state back onto the original abstract state shardings."""
+-  def _put(restored_leaf, abstract_leaf):
+-    if isinstance(restored_leaf, jax.Array) and isinstance(
+-        abstract_leaf, (jax.Array, jax.ShapeDtypeStruct)
+-    ):
+-      if restored_leaf.sharding != abstract_leaf.sharding:
+-        return jax.device_put(restored_leaf, abstract_leaf.sharding)
+-    return restored_leaf
+-
+   return jax.tree.map(_put, restored_pytree, original_abstract_pytree)

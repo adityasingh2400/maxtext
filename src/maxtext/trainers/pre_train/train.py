@@ -1,3 +1,4 @@
+import sys
 
 import logging
 import concurrent.futures
@@ -5,90 +6,6 @@ import copy
 from maxtext.utils import maxtext_utils
 from maxtext.utils import train_utils
 from maxtext.utils import sharding
-
-def _early_background_compiler(raw_config, recorder):
-    try:
-        import jax
-        _logger = logging.getLogger("maxtext")
-        
-        all_devices = jax.devices()
-        num_devices = len(all_devices)
-        
-        topology = getattr(raw_config, "topology", None)
-        devices_per_slice = getattr(topology, "num_devices_per_slice", 0) if topology else 0
-
-        if not devices_per_slice:
-            if raw_config.num_slices and raw_config.num_slices > 1:
-                devices_per_slice = num_devices // raw_config.num_slices
-            else:
-                _logger.info("ELASTIC_TIME: Skipping early compilations, could not infer devices per slice.")
-                return
-
-        num_slices = num_devices // devices_per_slice
-        if num_slices <= 1:
-            _logger.info("ELASTIC_TIME: Skipping early compilations, num_slices <= 1.")
-            return
-
-        # Execute a dummy setup_train_loop for N devices to extract abstract models & states
-        _logger.info("ELASTIC_TIME: Starting EARLY background compilation fallbacks prior to wait_for_slices.")
-        config = copy.deepcopy(raw_config)
-        import flax.linen as nn
-        
-        # We only compile for N-1, N-2 slices to avoid overloading compilation cache
-        for fallback_n in range(max(1, num_slices - 3), num_slices):
-            _logger.info("ELASTIC_TIME: Compiling early fallback for %d slices...", fallback_n)
-            fb_devices = all_devices[: fallback_n * devices_per_slice]
-            
-            fb_config = copy.deepcopy(config)
-            object.__setattr__(fb_config, "num_slices", fallback_n)
-            
-            # Reconstruct variables for the new topology
-            fb_mesh = maxtext_utils.get_mesh_from_config(fb_config, fb_devices)
-            
-            try:
-                # We do a lightweight setup_train_loop inside a deepcopy config 
-                # strictly generating abstract parameters:
-                setup_results = train_utils.setup_train_loop(fb_config, recorder, devices=fb_devices)
-                jit_model = setup_results[3]
-                state_mesh_shardings = setup_results[2]
-                state = setup_results[-1]
-                
-                p_train_fallback, _ = train_utils.jit_train_and_eval_step(
-                    fb_config,
-                    jit_model,
-                    fb_mesh,
-                    state,
-                    state_mesh_shardings,
-                    train_step,
-                    eval_step,
-                    None,
-                    None,
-                )
-                
-                data_sharding = sharding.get_input_data_sharding(fb_config, fb_mesh, rules=fb_config.logical_axis_rules)
-                abstract_batch_spec = maxtext_utils.get_shaped_batch(fb_config, batch_sharding=data_sharding)
-                
-                if isinstance(jit_model, nn.Module) or fb_config.enable_diloco:
-                    init_rng = jax.random.PRNGKey(0)
-                    nextrng = jax.jit(
-                        jax.random.fold_in,
-                        out_shardings=jax.sharding.NamedSharding(
-                            fb_mesh, jax.sharding.PartitionSpec()
-                        ),
-                    )(init_rng, 0)
-                    step_rng_args = (nextrng,)
-                else:
-                    step_rng_args = ()
-                    
-                p_train_fallback.lower(state, abstract_batch_spec, *step_rng_args).compile()
-                _logger.info("ELASTIC_TIME: Successfully cached compiled fallback for %d slices.", fallback_n)
-            except Exception as inner_e:
-                _logger.warning("ELASTIC_TIME: Failed early compilation for %d slices: %s", fallback_n, str(inner_e))
-                
-    except Exception as e:
-        import traceback
-        _logger.warning("FAILED early background compilation: %s", str(e))
-        traceback.print_exc()
 
 import time
 # Copyright 2023–2026 Google LLC
@@ -167,7 +84,6 @@ from maxtext.utils import train_utils
 from maxtext.utils.gradient_accumulation import gradient_accumulation_loss_and_grad
 from maxtext.utils.vocabulary_tiling import vocab_tiling_linen_loss, vocab_tiling_nnx_loss
 
-import logging
 from maxtext.utils.snapshotter import Snapshotter
 from pathwaysutils.elastic import manager as pathways_manager
 from pathwaysutils.elastic import elastic
@@ -766,7 +682,7 @@ def training_loop_iteration(
   eval_data_iterator = python_vars["eval_data_iterator"]
   metric_logger_instance = python_vars["metric_logger_instance"]
   prof = python_vars["prof"]
-  snapshot_mgr = python_vars.get("snapshot")
+  snapshot_mgr = python_vars["snapshot"]
 
   # Unpack immutable_data
   config = immutable_data["config"]  # for helpers
@@ -793,10 +709,7 @@ def training_loop_iteration(
     elastic_utils.maybe_elastic_scale_up(config, checkpoint_manager)
 
   with jax.profiler.StepTraceAnnotation("train", step_num=step):
-    if "prefetched_batch_future" in python_vars:
-      example_batch = python_vars.pop("prefetched_batch_future").result()
-    else:
-      example_batch = data_loader.load_next_batch(rampup_manager=rampup_manager)
+    example_batch = data_loader.load_next_batch(rampup_manager=rampup_manager)
     # DiLoCo's inner step takes the rng like the Linen step does.
     if isinstance(model, nn.Module) or config.enable_diloco:
       # pylint: disable=not-callable
@@ -813,9 +726,7 @@ def training_loop_iteration(
       with jax.set_mesh(mesh), nn_partitioning.axis_rules(logical_axis_rules_for_train):
         if shard_optimizer_over_data and isinstance(model, nn.Module):
           state = sharding.maybe_shard_with_name(state, state_mesh_shardings, shard_mode)
-        _logger.info('ELASTIC_TIME [10]: Starting train step iteration: %f', time.time())
         state, metrics = p_train_step(state, example_batch, *step_rng_args)
-        _logger.info('ELASTIC_TIME [11]: Finished train step iteration: %f', time.time())
         replicated_sharding = jax.sharding.NamedSharding(
             mesh, jax.sharding.PartitionSpec()
         )
@@ -878,14 +789,10 @@ def training_loop_iteration(
           "opt_state": state.opt_state,
       }
     else:
-      model_state = nnx.state(state.model) if hasattr(state, "model") else state
-      opt_state = (
-          nnx.state(state.optimizer) if hasattr(state, "optimizer") else None
-      )
-      state_dict = {"model": nnx.to_pure_dict(model_state)}
-      if opt_state is not None:
-        state_dict["optimizer"] = nnx.to_pure_dict(opt_state)
-    state_dict = train_utils.replicate_single_device_sharded_arrays(state_dict)
+      model_state = nnx.state(state.model)
+      opt_state = nnx.state(state.optimizer)
+      # TODO to support models with no opt_state.
+      state_dict = {"model": nnx.to_pure_dict(model_state), "optimizer": nnx.to_pure_dict(opt_state)}
     snapshot_mgr.save(step, state_dict)
 
   # Pack mutated state back to dicts
@@ -910,20 +817,14 @@ def recover(
   jax_device_state["p_eval_step"] = None
   jax_device_state["model"] = None
 
-  metric_logger_instance = python_vars.get("metric_logger_instance")
-  if metric_logger_instance is not None:
+  if metric_logger_instance := python_vars.get("metric_logger_instance"):
     # Cleanly clear the buffer at the very beginning of recovery to prevent
     # dead device reference errors from poisoning the global JAX runtime.
     metric_logger_instance.buffered_metrics.clear()
 
-  recorder = python_vars.get("recorder")
-  elastic_manager = python_vars.get("elastic_manager")
-  snapshot_mgr = (
-      python_vars.get("snapshot")
-      or python_vars.get("snapshot_mgr")
-      or python_vars.get("snapshot_manager")
-  )
-  import sys
+  recorder = python_vars["recorder"]
+  elastic_manager = python_vars["elastic_manager"]
+  snapshot_mgr = python_vars["snapshot"]
   if sys.exc_info()[1] is not None:
     sys.exc_info()[1].__traceback__ = None
 
@@ -954,7 +855,6 @@ def recover(
           slice_to_devices=elastic_manager.slice_to_devices,
           timeout=config.elastic_timeout_seconds,
       )
-      _logger.info('ELASTIC_TIME [2]: Waiting for slices finished: %f', time.time())
       elastic_manager.active_slice_indices = all_active_slices
       jax.config.update("jax_default_device", elastic_manager.default_device)
       _logger.info(
@@ -970,7 +870,7 @@ def recover(
       # Dynamically mutate the config to match the degraded slice topology
       elastic_utils.mutate_config_for_topology(config, elastic_manager)
       # Immediately cancel any in-flight background checkpoint saving operations on the existing manager
-      existing_checkpoint_manager = python_vars.get("checkpoint_manager")
+      existing_checkpoint_manager = python_vars["checkpoint_manager"]
       if existing_checkpoint_manager is not None:
         checkpointing.cancel_checkpoint_manager(existing_checkpoint_manager)
 
@@ -994,7 +894,6 @@ def recover(
           restore_checkpoint=False,
           checkpoint_manager=existing_checkpoint_manager,
       )
-      _logger.info('ELASTIC_TIME [3]: setup_train_loop finished: %f', time.time())
       init_rng = jax.device_put(
           init_rng,
           jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
@@ -1027,11 +926,9 @@ def recover(
         data_iterator.restore_state(early_restored_step)
 
       def _prefetch():
-        _logger.info('ELASTIC_TIME: Starting prefetch thread...')
         return data_loader.load_next_batch(rampup_manager=rampup_manager)
-      import concurrent.futures
       prefetch_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-      python_vars["prefetched_batch_future"] = prefetch_executor.submit(_prefetch)
+      
       # END EARLY DATALOADING (Prefetching)
       # -----------------------------------------------------------------------
 
@@ -1086,39 +983,21 @@ def recover(
             )
             restored_step = int(restored_state.step)
           else:
-            model_state = (
-                nnx.state(state.model) if hasattr(state, "model") else state
-            )
-            opt_state = (
-                nnx.state(state.optimizer)
-                if hasattr(state, "optimizer")
-                else None
-            )
-            abstract_dict = {"model": nnx.to_pure_dict(model_state)}
-            if opt_state is not None:
-              abstract_dict["optimizer"] = nnx.to_pure_dict(opt_state)
+            model_state = nnx.state(state.model)
+            opt_state = nnx.state(state.optimizer)
+            # TODO to support models with no opt_state.
+            abstract_dict = {"model": nnx.to_pure_dict(model_state), "optimizer": nnx.to_pure_dict(opt_state)}
 
-            act_model_state = (
-                nnx.state(active_state.model)
-                if hasattr(active_state, "model")
-                else active_state
-            )
-            act_opt_state = (
-                nnx.state(active_state.optimizer)
-                if hasattr(active_state, "optimizer")
-                else None
-            )
-            active_dict = {"model": nnx.to_pure_dict(act_model_state)}
-            if act_opt_state is not None:
-              active_dict["optimizer"] = nnx.to_pure_dict(act_opt_state)
+            act_model_state = nnx.state(active_state.model)
+            act_opt_state = nnx.state(active_state.optimizer)
+            # TODO to support models with no opt_state.
+            active_dict = {"model": nnx.to_pure_dict(act_model_state), "optimizer": nnx.to_pure_dict(act_opt_state)}
 
             restored_dict = jax.device_put(
                 active_dict, jax.tree.map(lambda x: x.sharding, abstract_dict)
             )
-            if hasattr(state, "model") and "model" in restored_dict:
-              nnx.update(state.model, restored_dict["model"])
-            if hasattr(state, "optimizer") and "optimizer" in restored_dict:
-              nnx.update(state.optimizer, restored_dict["optimizer"])
+            nnx.update(state.model, restored_dict["model"])
+            nnx.update(state.optimizer, restored_dict["optimizer"])
             restored_state = state
             try:
               if hasattr(state, "optimizer") and hasattr(state.optimizer, "step"):
@@ -1147,11 +1026,7 @@ def recover(
               "params": state.params,
               "opt_state": state.opt_state,
           }
-          replicated_abstract_dict = train_utils.replicate_single_device_sharded_arrays(abstract_dict)
-          _logger.info('ELASTIC_TIME [5]: Starting snapshot_mgr.load: %f', time.time())
-          restored_dict = snapshot_mgr.load(replicated_abstract_dict)
-          _logger.info('ELASTIC_TIME [6]: Finished snapshot_mgr.load: %f', time.time())
-          restored_dict = train_utils.restore_original_shardings(restored_dict, abstract_dict)
+          restored_dict = snapshot_mgr.load(abstract_dict)
           restored_state = state.replace(
               step=restored_dict["step"],
               params=restored_dict["params"],
@@ -1169,15 +1044,9 @@ def recover(
           abstract_dict = {"model": nnx.to_pure_dict(model_state)}
           if opt_state is not None:
             abstract_dict["optimizer"] = nnx.to_pure_dict(opt_state)
-          replicated_abstract_dict = train_utils.replicate_single_device_sharded_arrays(abstract_dict)
-          _logger.info('ELASTIC_TIME [5]: Starting snapshot_mgr.load: %f', time.time())
-          restored_dict = snapshot_mgr.load(replicated_abstract_dict)
-          _logger.info('ELASTIC_TIME [6]: Finished snapshot_mgr.load: %f', time.time())
-          restored_dict = train_utils.restore_original_shardings(restored_dict, abstract_dict)
-          if hasattr(state, "model") and "model" in restored_dict:
-            nnx.update(state.model, restored_dict["model"])
-          if hasattr(state, "optimizer") and "optimizer" in restored_dict:
-            nnx.update(state.optimizer, restored_dict["optimizer"])
+          restored_dict = snapshot_mgr.load(abstract_dict)
+          nnx.update(state.model, restored_dict["model"])
+          nnx.update(state.optimizer, restored_dict["optimizer"])
           restored_state = state
           try:
             if hasattr(state, "optimizer") and hasattr(state.optimizer, "step"):
@@ -1213,11 +1082,9 @@ def recover(
           "Recovery complete! Resuming safely at step %d...", restored_step
       )
       if "prefetched_batch_future" in python_vars and p_train_step is not None:
-          _logger.info('ELASTIC_TIME: Starting concurrent JIT compile...')
           try:
             # We construct a dummy batch matching the exact abstract shapes Grain will yield
             # so that XLA can hydrate the cache-hit and JIT compile in the background
-            from maxtext.utils import maxtext_utils
             # The Grain iterators are wrapped in RemoteIteratorWrapper which has no element_spec.
             # Instead, we directly query the deterministic static input shape constraints:
             data_sharding = sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules)
@@ -1443,14 +1310,10 @@ def train_loop(config, recorder, state=None):
           "opt_state": state.opt_state,
       }
     else:
-      model_state = nnx.state(state.model) if hasattr(state, "model") else state
-      opt_state = (
-          nnx.state(state.optimizer) if hasattr(state, "optimizer") else None
-      )
-      state_dict = {"model": nnx.to_pure_dict(model_state)}
-      if opt_state is not None:
-        state_dict["optimizer"] = nnx.to_pure_dict(opt_state)
-    state_dict = train_utils.replicate_single_device_sharded_arrays(state_dict)
+      model_state = nnx.state(state.model)
+      opt_state = nnx.state(state.optimizer)
+      # TODO to support models with no opt_state.
+      state_dict = {"model": nnx.to_pure_dict(model_state), "optimizer": nnx.to_pure_dict(opt_state)}
     snapshot_mgr.save(start_step, state_dict)
     # Block on the first snapshot at startup to guarantee it is secured before training begins
     snapshot_mgr.join()
@@ -1518,7 +1381,7 @@ def train_loop(config, recorder, state=None):
           # Scale-up check at the end of the step (only if elastic)
           if (
               config.elastic_enabled
-              and elastic_manager.all_slice_indices - elastic_manager.active_slice_indices
+              and elastic_manager.available_inactive_slices
           ):
             scale_up(
                 jax_device_state,
@@ -1541,7 +1404,6 @@ def train_loop(config, recorder, state=None):
             )
             needs_recovery = True
             e = None
-            import sys
             sys.exc_info()[1].__traceback__ = None
           else:
             # Non-elastic or unrelated JAX error: log and re-raise
@@ -1555,15 +1417,13 @@ def train_loop(config, recorder, state=None):
           needs_recovery = False
 
           # Join snapshot_mgr background thread queue to prevent race conditions during crash state reading!
-          snapshot_mgr_to_join = python_vars.get("snapshot") or python_vars.get("snapshot_mgr")
+          snapshot_mgr_to_join = python_vars["snapshot"]
           if snapshot_mgr_to_join is not None:
             snapshot_mgr_to_join.join()
 
           # Slice Failure Recovery
           try:
-            _logger.info('ELASTIC_TIME [1]: Starting recover call: %f', time.time())
             recover(jax_device_state, python_vars, immutable_data)
-            _logger.info('ELASTIC_TIME [9]: Recover call finished: %f', time.time())
           except Exception as recovery_err:
             _logger.exception("Error during recovery. Re-raising.")
             raise recovery_err
@@ -1674,10 +1534,6 @@ def main(argv: Sequence[str]) -> None:
   config, recorder = initialize(argv)
   record_goodput(recorder, RECORD_JOB_START_TIME)
   
-  if config.elastic_enabled:
-      executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-      executor.submit(_early_background_compiler, config, recorder)
-      
   train_func = get_train_func(config, recorder, argv)
   with maybe_monitor_goodput(config):
     train_func()

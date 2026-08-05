@@ -241,12 +241,12 @@ def maybe_initialize_jax_distributed_system(raw_keys):
   """
 
   # Early exit for cases where we don't need to initialize the jax distributed system.
-  if raw_keys["skip_jax_distributed_system"]:
+  if raw_keys.get("skip_jax_distributed_system", False):
     max_logging.log("Skipping jax distributed system due to skip_jax_distributed_system=True flag.")
     return
   if raw_keys["enable_single_controller"]:
     max_logging.log("Skipping jax distributed system since its not needed for single controller.")
-    if raw_keys["enable_multi_tier_checkpointing"]:
+    if raw_keys.get("enable_multi_tier_checkpointing", False):
       max_logging.log("Initializing multi-tier checkpointing for single controller...")
       mtc_init_kwargs = elastic_utils.single_controller_mtc_init_kwargs(raw_keys)
       initialize_multi_tier_checkpointing(
@@ -294,7 +294,7 @@ def maybe_initialize_jax_distributed_system(raw_keys):
 
   # Initialization for tpu backend
   max_logging.log("Attempting to initialize the jax distributed system for TPU backend...")
-  if raw_keys["enable_multi_tier_checkpointing"]:
+  if raw_keys.get("enable_multi_tier_checkpointing", False):
     initialize_multi_tier_checkpointing(
         local_checkpoint_directory=raw_keys["local_checkpoint_directory"],
         backup_interval_minutes=raw_keys["multi_tier_checkpointing_backup_interval_minutes"],

@@ -176,7 +176,7 @@ class MetricLogger:
           f"completed profiler activation/deactivation step: {step}",
       )
     else:
-      active_slices = len(elastic_utils.live_slice_indices(self.config)) if elastic_utils.elastic_enabled(self.config) else 1
+      active_slices = len(elastic_utils.live_slice_indices(self.config)) if elastic_utils.elastic_enabled(self.config) else self.config.num_slices
       log_parts.extend(
           [
               f"completed step: {step}",

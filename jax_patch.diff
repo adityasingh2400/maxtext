@@ -1,0 +1,12 @@
+--- a/jax/experimental/colocated_python/serialization.py
++++ b/jax/experimental/colocated_python/serialization.py
+@@ -320,7 +320,7 @@
+   # jax.Array via make_array_from_single_device_arrays. We should then use a
+   # sharding that spans all the execution devices - not just the addressable
+   # ones.
+   addressable_devices = devices.addressable_device_list
+-  mesh = jax.sharding.Mesh(tuple(addressable_devices), ("x",))
++  mesh = jax.sharding.Mesh(tuple(devices), ("x",))
+   replicated_sharding = jax.sharding.NamedSharding(
+       mesh, jax.sharding.PartitionSpec()
+   )

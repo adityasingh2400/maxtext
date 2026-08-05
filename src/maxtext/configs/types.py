@@ -2972,12 +2972,15 @@ class MaxTextConfig(
     def calculate_global_batch_sizes(per_device_batch_size, expansion_factor, num_devices, grad_accum_steps):
       """Helper to calculate global and micro batch sizes for training and loading."""
       if per_device_batch_size < 1.0:
-        micro_batch_to_load = max(1, int(num_devices * (expansion_factor if expansion_factor > 0 else 1)))
+        micro_batch_to_load = int(num_devices * (expansion_factor if expansion_factor > 0 else 1))
       else:
-        micro_batch_to_load = max(1, int(num_devices * per_device_batch_size * (expansion_factor if expansion_factor > 0 else 1)))
-      micro_batch_to_train = max(1, int(num_devices * per_device_batch_size))
-      global_batch_to_load = max(1, int(micro_batch_to_load * grad_accum_steps))
-      global_batch_to_train = max(1, int(micro_batch_to_train * grad_accum_steps))
+        micro_batch_to_load = int(num_devices * per_device_batch_size * (expansion_factor if expansion_factor > 0 else 1))
+      micro_batch_to_train = int(num_devices * per_device_batch_size)
+      global_batch_to_load = int(micro_batch_to_load * grad_accum_steps)
+      global_batch_to_train = int(micro_batch_to_train * grad_accum_steps)
+
+      if micro_batch_to_load < 1 or micro_batch_to_train < 1 or global_batch_to_load < 1 or global_batch_to_train < 1:
+        raise ValueError("Batch size calculated to be less than 1.")
       return global_batch_to_load, global_batch_to_train, micro_batch_to_train
 
     # Calculate final training batch sizes.
